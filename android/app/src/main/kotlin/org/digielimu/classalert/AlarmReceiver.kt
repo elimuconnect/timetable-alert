@@ -26,7 +26,11 @@ import java.util.concurrent.atomic.AtomicBoolean
 class AlarmReceiver : BroadcastReceiver() {
 
     companion object {
-        const val ACTION_PREFIX = "com.zaimtech.CLASS_ALERT_ALARM_"
+        // Keep this in sync with src/flet_alarm.py. New schedules use the
+        // V2 action. The legacy prefix is accepted so alarms created by an
+        // older build can still fire after an app update.
+        const val ACTION_PREFIX = "com.zaimtech.CLASS_ALERT_ALARM_V2_"
+        private const val LEGACY_ACTION_PREFIX = "com.zaimtech.CLASS_ALERT_ALARM_"
 
         const val EXTRA_ALARM_ID = "alarm_id"
         const val EXTRA_NOTIFICATION_ID = "notification_id"
@@ -80,7 +84,10 @@ class AlarmReceiver : BroadcastReceiver() {
             return
         }
 
-        if (!action.startsWith(ACTION_PREFIX)) {
+        if (
+            !action.startsWith(ACTION_PREFIX) &&
+            !action.startsWith(LEGACY_ACTION_PREFIX)
+        ) {
             Log.w(TAG, "ALARM_IGNORED: Unexpected action=$action")
             return
         }
