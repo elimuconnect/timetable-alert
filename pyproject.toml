@@ -33,7 +33,7 @@ copyright = "Copyright (C) 2026 by Digi Elimu"
 path = "src"
 
 [tool.flet.flutter.pubspec.dependency_overrides]
-jni = "1.1.0"
+jni = "1.2.0"
 
 [tool.flet.android.permission]
 "android.permission.POST_NOTIFICATIONS" = true
