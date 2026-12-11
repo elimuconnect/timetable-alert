@@ -9,10 +9,12 @@ import traceback
 from datetime import datetime, time, timedelta
 
 import flet as ft
-import flet_permission_handler as fph
 import flet_webview_all as fwa
-from android_notify import Notification
-import tts
+import flet_notifications as ftn
+try:
+    import tts
+except Exception:
+    tts = None
 
 
 # ============================================================
@@ -83,6 +85,9 @@ class SmartAlert:
         self._tts = None
         self._tts_initializing = False
         self._tts_lock = asyncio.Lock()
+        self._fallback_notifications = {}
+        self.notifications = ftn.Notifications(on_tap=self._on_notification_tap)
+        page.services.append(self.notifications)
 
         # ----------------------------------------------------
         # LOAD HTML
@@ -159,16 +164,6 @@ class SmartAlert:
                     icon_color=ft.Colors.GREEN,
                     on_click=self._on_test_clicked,
                 ),
-                ft.IconButton(
-                    icon=ft.Icons.ALARM_ADD,
-                    tooltip="Native alarm test (20 s)",
-                    on_click=lambda _: self._native_test(),
-                ),
-                ft.IconButton(
-                    icon=ft.Icons.ARTICLE,
-                    tooltip="Native alarm log",
-                    on_click=lambda _: self._show_native_log(),
-                ),
             ],
         )
 
@@ -176,14 +171,9 @@ class SmartAlert:
 
         _log("STARTUP: UI created successfully")
 
-        self._start_task(
-            self.request_permission,
-            "permissions",
-        )
-        self._start_task(
-            self.restore_alarms,
-            "restore_alarms",
-        )
+        self._start_task(self.request_permission, "permissions")
+        self._start_task(self.restore_alarms, "restore_alarms")
+        page.on_app_lifecycle_state_change = self._on_lifecycle_change
         self._start_task(
             self.show_last_log,
             "show_last_log",
@@ -228,51 +218,6 @@ class SmartAlert:
                 )
             )
 
-    # ========================================================
-    # NATIVE ALARM DIAGNOSTICS
-    # ========================================================
-
-    def _native_test(self):
-        try:
-            from flet_alarm import schedule_native_test
-
-            self._toast(schedule_native_test(20), ok=True)
-        except Exception as exc:
-            _log(
-                f"NATIVE TEST ERROR: {exc!r}\n"
-                + traceback.format_exc()
-            )
-            self._toast(f"Native test failed: {exc!r}", ok=False)
-
-    def _show_native_log(self):
-        try:
-            from flet_alarm import read_native_log
-
-            text = read_native_log()
-        except Exception as exc:
-            _log(
-                f"NATIVE LOG ERROR: {exc!r}\n"
-                + traceback.format_exc()
-            )
-            text = f"Could not read native log: {exc!r}"
-
-        self.page.show_dialog(
-            ft.AlertDialog(
-                title=ft.Text("Native alarm log"),
-                content=ft.Column(
-                    [ft.Text(text, selectable=True, size=11)],
-                    scroll=ft.ScrollMode.AUTO,
-                    height=400,
-                ),
-                actions=[
-                    ft.TextButton(
-                        "OK",
-                        on_click=lambda _: self.close_dialog(),
-                    )
-                ],
-            )
-        )
-
     def _on_test_clicked(self, _):
         self._start_task(
             self.test_notification,
@@ -297,26 +242,8 @@ class SmartAlert:
                 return
 
             lessons = self._parse_payload(data)
-            scheduled, skipped = self.sync_timetable(lessons)
-
-            if scheduled == 0:
-                self._toast(
-                    "No new timetable alarms were registered. "
-                    "Check debug.log. Existing saved alarms were retained "
-                    "where possible.",
-                    ok=False,
-                )
-            elif skipped:
-                self._toast(
-                    f"{scheduled} lesson alerts set; "
-                    f"{skipped} lesson(s) skipped.",
-                    ok=True,
-                )
-            else:
-                self._toast(
-                    f"{scheduled} lesson alerts set.",
-                    ok=True,
-                )
+            self._start_task(lambda: self._sync_and_report(lessons), "sync_timetable")
+            return
 
         except (ValueError, TypeError) as exc:
             _log(f"WEBVIEW: invalid message: {exc!r}")
@@ -406,7 +333,16 @@ class SmartAlert:
     # TIMETABLE VALIDATION AND REGISTRATION
     # ========================================================
 
-    def sync_timetable(self, lessons):
+    async def _sync_and_report(self, lessons):
+        scheduled, skipped = await self.sync_timetable(lessons)
+        if scheduled == 0:
+            self._toast("No new timetable alarms were registered. Check debug.log.", ok=False)
+        elif skipped:
+            self._toast(f"{scheduled} lesson alerts set; {skipped} lesson(s) skipped.")
+        else:
+            self._toast(f"{scheduled} lesson alerts set.")
+
+    async def sync_timetable(self, lessons):
         if not isinstance(lessons, list) or not lessons:
             _log("TIMETABLE: empty or invalid timetable rejected")
             return 0, 1
@@ -458,7 +394,7 @@ class SmartAlert:
 
         for record in records:
             try:
-                self._schedule_alarm(
+                await self._schedule_alarm(
                     record["id"],
                     record["time"],
                     record["subject"],
@@ -477,7 +413,7 @@ class SmartAlert:
 
         if len(scheduled_records) != len(records):
             for record in scheduled_records:
-                self._cancel_alarm(record["id"])
+                await self._cancel_alarm(record["id"])
 
             _log(
                 "TIMETABLE: registration failed; "
@@ -487,7 +423,7 @@ class SmartAlert:
 
         if not self._save_records(records):
             for record in scheduled_records:
-                self._cancel_alarm(record["id"])
+                await self._cancel_alarm(record["id"])
 
             _log("TIMETABLE: save failed; new alarms cancelled")
             return 0, skipped + 1
@@ -496,7 +432,7 @@ class SmartAlert:
 
         for old in old_records:
             if int(old["id"]) not in new_ids:
-                self._cancel_alarm(old["id"])
+                await self._cancel_alarm(old["id"])
 
         _log(
             f"TIMETABLE: replacement complete; "
@@ -731,7 +667,7 @@ class SmartAlert:
     # ANDROID ALARMS
     # ========================================================
 
-    def _schedule_alarm(
+    async def _schedule_alarm(
         self,
         nt_id,
         when,
@@ -739,8 +675,6 @@ class SmartAlert:
         grade,
         speech="",
     ):
-        from flet_alarm import FletAlarm
-
         if not isinstance(when, datetime):
             raise TypeError("Alarm time must be datetime")
 
@@ -771,60 +705,89 @@ class SmartAlert:
             f"speech={speech_text!r}"
         )
 
-        alarm = FletAlarm()
-        result = alarm.set_alarm(
-            when,
-            nt_id,
-            title=title,
-            message=message,
-            speech_text=speech_text,
-            repeat_weekly=True,
-        )
-
-        if result is False:
-            raise RuntimeError(
-                f"FletAlarm returned failure for alarm {nt_id}"
+        options = self._alarm_notification_options()
+        if self.page.platform in (ft.PagePlatform.LINUX, ft.PagePlatform.WEB):
+            old_task = self._fallback_notifications.pop(int(nt_id), None)
+            if old_task:
+                old_task.cancel()
+            self._fallback_notifications[int(nt_id)] = asyncio.create_task(
+                self._run_foreground_reminder(
+                    int(nt_id), when, title, message, speech_text
+                )
+            )
+        else:
+            weekly = self.page.platform in (
+                ft.PagePlatform.ANDROID,
+                ft.PagePlatform.IOS,
+                ft.PagePlatform.MACOS,
+            )
+            await self.notifications.schedule(
+                id=int(nt_id), when=when, title=title, body=message,
+                payload=speech_text, options=options,
+                match_components=(
+                    ftn.DateTimeComponents.DAY_OF_WEEK_AND_TIME if weekly else None
+                ),
+                schedule_mode=ftn.AndroidScheduleMode.EXACT_ALLOW_WHILE_IDLE,
             )
 
         _log(f"ALARM: registered id={nt_id}")
 
-    def _cancel_alarm(self, nt_id):
+    async def _cancel_alarm(self, nt_id):
+        task = self._fallback_notifications.pop(int(nt_id), None)
+        if task:
+            task.cancel()
         try:
-            from flet_alarm import FletAlarm
-            FletAlarm().cancel_alarm(nt_id)
-            _log(f"ALARM: cancelled id={nt_id}")
+            await self.notifications.cancel(int(nt_id))
+            _log(f"NOTIFICATION: cancelled id={nt_id}")
         except Exception as exc:
             _log(
                 f"ALARM: cancel ERROR id={nt_id}: {exc!r}"
             )
 
+    async def _run_foreground_reminder(self, nt_id, when, title, body, speech):
+        """Linux and web cannot persist scheduled notifications; notify while app runs."""
         try:
-            Notification(id=nt_id).cancel(nt_id)
+            while True:
+                delay = (when - datetime.now()).total_seconds()
+                if delay > 0:
+                    await asyncio.sleep(delay)
+                await self.notifications.show(
+                    id=nt_id, title=title, body=body, payload=speech
+                )
+                when += timedelta(days=7)
+        except asyncio.CancelledError:
+            raise
         except Exception as exc:
-            _log(f"NOTIFICATION: cancel ERROR: {exc!r}")
+            _log(f"FOREGROUND REMINDER failed id={nt_id}: {exc!r}")
+
+    @staticmethod
+    def _alarm_notification_options():
+        return ftn.NotificationOptions(
+            android=ftn.AndroidOptions(
+                full_screen_intent=True,
+                category=ftn.AndroidCategory.ALARM,
+                channel=ftn.NotificationChannel(
+                    id="class_alerts",
+                    name="Class alerts",
+                    description="Scheduled timetable reminders",
+                    importance=ftn.AndroidImportance.MAX,
+                    play_sound=True,
+                    enable_vibration=True,
+                ),
+            )
+        )
+
 
     # ========================================================
     # NOTIFICATIONS
     # ========================================================
 
-    @staticmethod
-    def _build_notification(nt_id, title, body):
-        return Notification(
-            id=nt_id,
-            title=title,
-            message=body,
-        )
-
-    @staticmethod
-    def _send_notification(notification, body):
+    async def _send_notification(self, nt_id, title, body):
         try:
-            try:
-                notification.setBigText(body)
-            except Exception:
-                pass
-
-            result = notification.send(silent=False)
-            _log(f"NOTIFICATION: send returned {result!r}")
+            await self.notifications.show(
+                id=nt_id, title=title, body=body,
+                options=self._alarm_notification_options(),
+            )
             return True
 
         except Exception as exc:
@@ -893,7 +856,7 @@ class SmartAlert:
                     record["time"] = alarm_time
                     changed = True
 
-                self._schedule_alarm(
+                await self._schedule_alarm(
                     record["id"],
                     alarm_time,
                     record["subject"],
@@ -976,6 +939,8 @@ class SmartAlert:
 
             try:
                 _log("TTS: creating engine for manual test")
+                if tts is None or self.page.platform != ft.PagePlatform.ANDROID:
+                    raise RuntimeError("Native TTS is available only on Android")
                 self._tts = tts.TTS()
 
                 ready = await asyncio.to_thread(
@@ -1032,15 +997,10 @@ class SmartAlert:
 
     async def test_notification(self):
         body = "If you see this, notifications are working!"
+        if self.page.platform == ft.PagePlatform.WEB:
+            await self.notifications.request_permissions()
 
-        sent = self._send_notification(
-            self._build_notification(
-                999,
-                "Test Notification",
-                body,
-            ),
-            body,
-        )
+        sent = await self._send_notification(999, "Test Notification", body)
 
         self._toast(
             "Test notification sent."
@@ -1049,7 +1009,8 @@ class SmartAlert:
             ok=sent,
         )
 
-        self._start_task(self.test_voice, "test_voice")
+        if self.page.platform == ft.PagePlatform.ANDROID:
+            self._start_task(self.test_voice, "test_voice")
 
     async def test_voice(self):
         await asyncio.sleep(1)
@@ -1104,47 +1065,32 @@ class SmartAlert:
 
     async def request_permission(self):
         try:
-            handler = fph.PermissionHandler()
-
-            permissions = (
-                (
-                    fph.Permission.SCHEDULE_EXACT_ALARM,
-                    "Exact alarm",
-                ),
-                (
-                    fph.Permission.NOTIFICATION,
-                    "Notification",
-                ),
-                (
-                    fph.Permission.SYSTEM_ALERT_WINDOW,
-                    "Overlay",
-                ),
-            )
-
-            for permission, label in permissions:
-                try:
-                    result = await handler.request(permission)
-                    _log(f"PERMISSION: {label}: {result!r}")
-
-                except Exception as exc:
-                    _log(
-                        f"PERMISSION: {label} ERROR: {exc!r}"
-                    )
-
-            try:
-                await handler.request(
-                    fph.Permission.IGNORE_BATTERY_OPTIMIZATIONS
-                )
-            except Exception as exc:
-                _log(f"PERMISSION: battery request ERROR: {exc!r}")
-
-            _log("PERMISSION: requests completed")
+            if self.page.platform != ft.PagePlatform.WEB:
+                granted = await self.notifications.request_permissions()
+                _log(f"PERMISSION: notifications: {granted}")
+            if self.page.platform == ft.PagePlatform.ANDROID:
+                exact = await self.notifications.request_exact_alarm_permission()
+                full_screen = await self.notifications.request_full_screen_intent_permission()
+                _log(f"PERMISSION: exact={exact}; full_screen={full_screen}")
 
         except Exception as exc:
             _log(
                 f"PERMISSION: ERROR: {exc!r}\n"
                 + traceback.format_exc()
             )
+
+    async def _on_notification_tap(self, event):
+        text = (event.payload or "").strip()
+        if text and self.page.platform == ft.PagePlatform.ANDROID:
+            if await self._ensure_tts_ready():
+                self._speak_alert(text)
+        elif self.page.platform == ft.PagePlatform.WINDOWS:
+            # Windows delivers recurring calendar schedules only once.
+            await self.restore_alarms()
+
+    async def _on_lifecycle_change(self, event):
+        if event.state == ft.AppLifecycleState.RESUME:
+            await self.restore_alarms()
 
 
 # ============================================================

@@ -12,6 +12,9 @@ env:
   PYTHONUTF8: "1"
   FLET_CLI_NO_RICH_OUTPUT: "1"
 
+permissions:
+  contents: read
+
 jobs:
   build:
     name: Build ${{ matrix.name }}
@@ -24,7 +27,7 @@ jobs:
           # -------- Android --------
           - name: apk
             runner: ubuntu-latest
-            build_cmd: "flet build apk"
+            build_cmd: "flet build apk --arch arm64-v8a armeabi-v7a x86_64"
             artifact_path: "build/apk"
             needs_linux_deps: false
 
@@ -62,11 +65,11 @@ jobs:
           #   needs_linux_deps: false
 
           # -------- Web --------
-          # - name: web
-          #   runner: ubuntu-latest
-          #   build_cmd: "flet build web"
-          #   artifact_path: "build/web"
-          #   needs_linux_deps: false
+          - name: web
+            runner: ubuntu-latest
+            build_cmd: "flet build web"
+            artifact_path: "build/web"
+            needs_linux_deps: false
 
     steps:
       # ------------------------------------------------------------
@@ -177,17 +180,6 @@ jobs:
             echo "WARNING: src/index.html not found"
           }
 
-          if [ "${{ matrix.name }}" = "apk" ]; then
-            test -f native/AlarmReceiver.kt || {
-              echo "ERROR: native/AlarmReceiver.kt not found"
-              exit 1
-            }
-            test -f tools/inject_native.py || {
-              echo "ERROR: tools/inject_native.py not found"
-              exit 1
-            }
-          fi
-
           echo "Project files checked successfully."
 
       # ------------------------------------------------------------
@@ -196,100 +188,23 @@ jobs:
       - name: Build app
         shell: bash
         run: |
-          uv run ${{ matrix.build_cmd }} --yes --verbose
-
-      # ------------------------------------------------------------
-      # INJECT NATIVE ALARM RECEIVER + REBUILD (APK ONLY)
-      # flet build ignores the repo's android/ folder, so the Kotlin
-      # receiver and its <receiver> manifest entry are added to the
-      # generated Flutter project (build/flutter) and the APK is rebuilt.
-      # ------------------------------------------------------------
-      - name: Inject native receiver and rebuild APK
-        if: matrix.name == 'apk'
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          FLUTTER_BIN="$(find "$HOME/flutter" -maxdepth 4 -type f -name flutter -path '*/bin/*' | head -n 1)"
-          if [ -z "$FLUTTER_BIN" ]; then
-            echo "ERROR: Flutter SDK not found under $HOME/flutter"
-            ls -la "$HOME" || true
-            exit 1
+          if [ "${{ matrix.name }}" = "web" ]; then
+            REPO_NAME="${GITHUB_REPOSITORY#*/}"
+            if [[ "$REPO_NAME" == *.github.io ]]; then
+              BASE_URL="/"
+            else
+              BASE_URL="/$REPO_NAME/"
+            fi
+            uv run ${{ matrix.build_cmd }} --base-url "$BASE_URL" --yes --verbose
+          else
+            uv run ${{ matrix.build_cmd }} --yes --verbose
           fi
-          echo "Using Flutter: $FLUTTER_BIN"
 
-          test -d build/flutter || {
-            echo "ERROR: build/flutter not found (flet build layout changed?)"
-            ls -la build || true
-            exit 1
-          }
-
-          python tools/inject_native.py build/flutter native/AlarmReceiver.kt
-
-          echo "---- Patched manifest ----"
-          cat build/flutter/android/app/src/main/AndroidManifest.xml
-
-          # flet sets this variable itself when it runs flutter; a manual
-          # flutter build needs it too (serious_python reads it in Gradle).
-          export SERIOUS_PYTHON_SITE_PACKAGES="$PWD/build/site-packages"
-          if [ ! -d "$SERIOUS_PYTHON_SITE_PACKAGES" ]; then
-            echo "ERROR: $SERIOUS_PYTHON_SITE_PACKAGES not found"
-            ls -la build || true
-            exit 1
-          fi
-          echo "SERIOUS_PYTHON_SITE_PACKAGES=$SERIOUS_PYTHON_SITE_PACKAGES"
-
-          (
-            cd build/flutter
-            # TIP: compare these flags with the "flutter build apk ..." line
-            # in the verbose log of the previous step, and add any extra
-            # flags that flet used (for example --target-platform).
-            "$FLUTTER_BIN" build apk \
-              --target-platform android-arm64,android-x64,android-arm \
-              --build-name 0.1.2 \
-              --no-version-check \
-              --suppress-analytics
-          )
-
-          APK_SRC="build/flutter/build/app/outputs/flutter-apk/app-release.apk"
-          test -f "$APK_SRC" || {
-            echo "ERROR: rebuilt APK not found at $APK_SRC"
-            find build/flutter/build/app/outputs -name '*.apk' || true
-            exit 1
-          }
-
-          # Replace flet's plain APK (Class-Alert.apk) with the native build so
-          # the artifact contains exactly one APK and it always has the receiver.
-          mkdir -p build/apk
-          rm -f build/apk/*.apk build/apk/*.sha1
-          cp "$APK_SRC" build/apk/Class-Alert.apk
-          ls -la build/apk
-
-      # ------------------------------------------------------------
-      # VERIFY THE RECEIVER IS REALLY INSIDE THE APK
-      # ------------------------------------------------------------
-      - name: Verify receiver is in the APK
-        if: matrix.name == 'apk'
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          AAPT2="$(find "$ANDROID_HOME/build-tools" -name aapt2 | sort | tail -n 1)"
-          APK="build/apk/Class-Alert.apk"
-
-          "$AAPT2" dump xmltree "$APK" --file AndroidManifest.xml > manifest_dump.txt
-
-          grep -q "org.digielimu.classalert.AlarmReceiver" manifest_dump.txt \
-            || { echo "FAIL: receiver missing from APK manifest"; exit 1; }
-          grep -q "TTS_SERVICE" manifest_dump.txt \
-            || { echo "FAIL: TTS_SERVICE query missing from APK manifest"; exit 1; }
-
-          rm -rf dex_check && mkdir dex_check
-          unzip -q -o "$APK" 'classes*.dex' -d dex_check
-          grep -rla "org/digielimu/classalert/AlarmReceiver" dex_check \
-            || { echo "FAIL: AlarmReceiver class missing from APK dex"; exit 1; }
-
-          echo "OK: AlarmReceiver is in the APK manifest and dex."
+      - name: Upload web app for GitHub Pages
+        if: matrix.name == 'web'
+        uses: actions/upload-pages-artifact@v4
+        with:
+          path: build/web
 
       # ------------------------------------------------------------
       # UPLOAD APK / BUILD ARTIFACT
@@ -301,3 +216,22 @@ jobs:
           path: ${{ matrix.artifact_path }}
           if-no-files-found: error
           overwrite: false
+
+  deploy-pages:
+    name: Deploy web app to GitHub Pages
+    if: github.event_name != 'pull_request' && github.ref_name == github.event.repository.default_branch
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    permissions:
+      pages: write
+      id-token: write
+    steps:
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@v5
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

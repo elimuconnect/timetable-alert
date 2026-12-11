@@ -1,11 +1,28 @@
-from jnius import autoclass
+from jnius import autoclass, PythonJavaClass, java_method
 import time
+import threading
 
 # Android classes
 Locale = autoclass("java.util.Locale")
 TextToSpeech = autoclass("android.speech.tts.TextToSpeech")
 JavaString = autoclass("java.lang.String")
 Bundle = autoclass("android.os.Bundle")
+HashMap = autoclass("java.util.HashMap")
+BuildVersion = autoclass("android.os.Build$VERSION")
+
+
+class _InitListener(PythonJavaClass):
+    __javainterfaces__ = ["android/speech/tts/TextToSpeech$OnInitListener"]
+    __javacontext__ = "app"
+
+    def __init__(self, owner):
+        super().__init__()
+        self.owner = owner
+
+    @java_method("(I)V")
+    def onInit(self, status):
+        self.owner.status = status
+        self.owner._initialized.set()
 
 
 def _get_context():
@@ -15,21 +32,6 @@ def _get_context():
     We prefer the Flet activity when available, then fall back
     to Android's ActivityThread.
     """
-
-    try:
-        from flet_alarm import PythonActivity
-
-        if PythonActivity is not None:
-            activity = PythonActivity.mActivity
-
-            if activity is not None:
-                return (
-                    activity.getApplicationContext(),
-                    "flet-activity",
-                )
-
-    except Exception as e:
-        print(f"TTS activity context unavailable: {e}")
 
     try:
         ActivityThread = autoclass("android.app.ActivityThread")
@@ -63,6 +65,8 @@ class TTS:
         self.ready = False
         self.error = None
         self._tts = None
+        self._initialized = threading.Event()
+        self._listener = _InitListener(self)
 
         print(
             f"TTS: Creating Android TextToSpeech "
@@ -79,11 +83,8 @@ class TTS:
         try:
             self._tts = TextToSpeech(
                 self.context,
-                None,
+                self._listener,
             )
-
-            # Give Android a short opportunity to initialize.
-            time.sleep(0.5)
 
             print("TTS: Android TextToSpeech object created.")
 
@@ -109,79 +110,23 @@ class TTS:
             self.error = "TextToSpeech engine was not created."
             return False
 
-        start = time.time()
-
         print("TTS: Waiting for Android TTS to become ready...")
+        if not self._initialized.wait(timeout):
+            self.error = "Timed out waiting for the Android TTS engine."
+            return False
 
-        while time.time() - start < timeout:
-
+        for locale in (Locale("en", "KE"), Locale.UK, Locale.US, Locale.getDefault()):
             try:
-                # First try Kenyan English.
-                try:
-                    status = self._tts.setLanguage(
-                        Locale("en", "KE")
-                    )
-
-                    if (
-                        status != TextToSpeech.LANG_MISSING_DATA
-                        and status != TextToSpeech.LANG_NOT_SUPPORTED
-                        and status >= 0
-                    ):
-                        self.status = status
-                        self.ready = True
-                        self.error = None
-
-                        self._configure_voice()
-
-                        print(
-                            "TTS: Ready using English (Kenya)."
-                        )
-
-                        return True
-
-                except Exception as e:
-                    print(
-                        f"TTS: en-KE unavailable: {e}"
-                    )
-
-                # Fall back to US English.
-                status = self._tts.setLanguage(
-                    Locale.US
-                )
-
-                self.status = status
-
-                if status == TextToSpeech.LANG_MISSING_DATA:
-                    self.error = (
-                        "TTS language data is missing."
-                    )
-
-                elif status == TextToSpeech.LANG_NOT_SUPPORTED:
-                    self.error = (
-                        "English language is not supported."
-                    )
-
-                elif status >= 0:
+                status = self._tts.setLanguage(locale)
+                if status >= 0:
+                    self.status = status
                     self.ready = True
                     self.error = None
-
                     self._configure_voice()
-
-                    print(
-                        "TTS: Ready using English (US)."
-                    )
-
+                    print(f"TTS: Ready using {locale}.")
                     return True
-
-            except Exception as e:
-                self.status = None
-                self.error = str(e)
-
-                print(
-                    f"TTS: Initialization check error: {e}"
-                )
-
-            time.sleep(0.25)
+            except Exception as exc:
+                self.error = str(exc)
 
         self.ready = False
 
@@ -246,16 +191,20 @@ class TTS:
 
             java_text = JavaString(text)
 
-            params = Bundle()
-
-            result = self._tts.speak(
-                java_text,
-                TextToSpeech.QUEUE_FLUSH,
-                params,
-                JavaString(
-                    f"lesson_alert_{int(time.time() * 1000)}"
-                ),
-            )
+            utterance_id = JavaString(f"lesson_alert_{int(time.time() * 1000)}")
+            if BuildVersion.SDK_INT >= 21:
+                params = Bundle()
+                result = self._tts.speak(
+                    java_text, TextToSpeech.QUEUE_FLUSH, params, utterance_id
+                )
+            else:
+                params = HashMap()
+                params.put(
+                    TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID, utterance_id
+                )
+                result = self._tts.speak(
+                    java_text, TextToSpeech.QUEUE_FLUSH, params
+                )
 
             print(
                 f"TTS: Android speak() returned {result}"
