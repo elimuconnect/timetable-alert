@@ -63,13 +63,6 @@ jobs:
             artifact_path: "build/ipa"
             needs_linux_deps: false
 
-          # -------- Web --------
-          - name: web
-            runner: ubuntu-latest
-            build_cmd: "flet build web"
-            artifact_path: "build/web"
-            needs_linux_deps: false
-
     steps:
       # ------------------------------------------------------------
       # CHECKOUT
@@ -187,23 +180,7 @@ jobs:
       - name: Build app
         shell: bash
         run: |
-          if [ "${{ matrix.name }}" = "web" ]; then
-            REPO_NAME="${GITHUB_REPOSITORY#*/}"
-            if [[ "$REPO_NAME" == *.github.io ]]; then
-              BASE_URL="/"
-            else
-              BASE_URL="/$REPO_NAME/"
-            fi
-            uv run ${{ matrix.build_cmd }} --base-url "$BASE_URL" --yes --verbose
-          else
-            uv run ${{ matrix.build_cmd }} --yes --verbose
-          fi
-
-      - name: Upload web app for GitHub Pages
-        if: matrix.name == 'web'
-        uses: actions/upload-pages-artifact@v4
-        with:
-          path: build/web
+          uv run ${{ matrix.build_cmd }} --yes --verbose
 
       # ------------------------------------------------------------
       # UPLOAD APK / BUILD ARTIFACT
@@ -216,10 +193,47 @@ jobs:
           if-no-files-found: error
           overwrite: false
 
+  build-web:
+    name: Build web app for GitHub Pages
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Setup uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          enable-cache: true
+
+      - name: Install project dependencies
+        run: uv sync
+
+      - name: Build web app
+        shell: bash
+        run: |
+          REPO_NAME="${GITHUB_REPOSITORY#*/}"
+          if [[ "$REPO_NAME" == *.github.io ]]; then
+            BASE_URL="/"
+          else
+            BASE_URL="/$REPO_NAME/"
+          fi
+          uv run flet build web --base-url "$BASE_URL" --yes --verbose
+
+      - name: Upload web app for GitHub Pages
+        uses: actions/upload-pages-artifact@v4
+        with:
+          path: build/web
+
   deploy-pages:
     name: Deploy web app to GitHub Pages
     if: github.event_name != 'pull_request' && github.ref_name == github.event.repository.default_branch
-    needs: build
+    needs: build-web
     runs-on: ubuntu-latest
     environment:
       name: github-pages
