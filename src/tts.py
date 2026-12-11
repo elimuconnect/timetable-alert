@@ -1,4 +1,5 @@
 from jnius import autoclass, PythonJavaClass, java_method
+import os
 import time
 import threading
 
@@ -27,21 +28,31 @@ class _InitListener(PythonJavaClass):
 
 def _get_context():
     """
-    Get a valid Android application context.
+    Get the current Flet Android activity context.
 
-    We prefer the Flet activity when available, then fall back
-    to Android's ActivityThread.
+    TextToSpeech works with an Activity context, and Flet exposes its
+    activity host class through MAIN_ACTIVITY_HOST_CLASS_NAME. Fall back
+    to the application context for background/non-UI entry points.
     """
+
+    host_class_name = os.environ.get("MAIN_ACTIVITY_HOST_CLASS_NAME")
+    if host_class_name:
+        try:
+            activity_host = autoclass(host_class_name)
+            activity = activity_host.mActivity
+            if activity is not None:
+                return activity, f"flet-activity:{host_class_name}"
+        except Exception as exc:
+            print(f"TTS Flet activity unavailable: {exc}")
 
     try:
         ActivityThread = autoclass("android.app.ActivityThread")
         app = ActivityThread.currentApplication()
 
         if app is not None:
-            return (
-                app.getApplicationContext(),
-                "activity-thread",
-            )
+            context = app.getApplicationContext()
+            if context is not None:
+                return context, "application-context"
 
     except Exception as e:
         print(f"TTS ActivityThread context unavailable: {e}")
