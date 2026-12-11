@@ -87,7 +87,6 @@ class SmartAlert:
         self._tts_lock = asyncio.Lock()
         self._fallback_notifications = {}
         self.notifications = ftn.Notifications(on_tap=self._on_notification_tap)
-        page.services.append(self.notifications)
 
         # ----------------------------------------------------
         # LOAD HTML
@@ -164,6 +163,11 @@ class SmartAlert:
                     icon_color=ft.Colors.GREEN,
                     on_click=self._on_test_clicked,
                 ),
+                ft.IconButton(
+                    icon=ft.Icons.NOTIFICATIONS,
+                    tooltip="Request notification and alarm permissions",
+                    on_click=self._on_permissions_clicked,
+                ),
             ],
         )
 
@@ -171,13 +175,14 @@ class SmartAlert:
 
         _log("STARTUP: UI created successfully")
 
-        self._start_task(self.request_permission, "permissions")
+        if self.page.platform in (
+            ft.PagePlatform.ANDROID,
+            ft.PagePlatform.IOS,
+        ):
+            self._start_task(self.request_permission, "permissions")
+
         self._start_task(self.restore_alarms, "restore_alarms")
         page.on_app_lifecycle_state_change = self._on_lifecycle_change
-        self._start_task(
-            self.show_last_log,
-            "show_last_log",
-        )
 
         _log("STARTUP: SmartAlert initialized successfully")
 
@@ -222,6 +227,12 @@ class SmartAlert:
         self._start_task(
             self.test_notification,
             "test_notification",
+        )
+
+    def _on_permissions_clicked(self, _):
+        self._start_task(
+            lambda: self.request_permission(from_user=True),
+            "manual_permissions",
         )
 
     # ========================================================
@@ -705,8 +716,12 @@ class SmartAlert:
             f"speech={speech_text!r}"
         )
 
-        options = self._alarm_notification_options()
-        if self.page.platform in (ft.PagePlatform.LINUX, ft.PagePlatform.WEB):
+        options = (
+            self._alarm_notification_options()
+            if self.page.platform == ft.PagePlatform.ANDROID
+            else None
+        )
+        if self.page.web or self.page.platform == ft.PagePlatform.LINUX:
             old_task = self._fallback_notifications.pop(int(nt_id), None)
             if old_task:
                 old_task.cancel()
@@ -786,7 +801,11 @@ class SmartAlert:
         try:
             await self.notifications.show(
                 id=nt_id, title=title, body=body,
-                options=self._alarm_notification_options(),
+                options=(
+                    self._alarm_notification_options()
+                    if self.page.platform == ft.PagePlatform.ANDROID
+                    else None
+                ),
             )
             return True
 
@@ -997,7 +1016,7 @@ class SmartAlert:
 
     async def test_notification(self):
         body = "If you see this, notifications are working!"
-        if self.page.platform == ft.PagePlatform.WEB:
+        if self.page.web:
             await self.notifications.request_permissions()
 
         sent = await self._send_notification(999, "Test Notification", body)
@@ -1063,11 +1082,26 @@ class SmartAlert:
     # PERMISSIONS
     # ========================================================
 
-    async def request_permission(self):
+    async def request_permission(self, from_user=False):
         try:
-            if self.page.platform != ft.PagePlatform.WEB:
+            if not self.page.web or from_user:
                 granted = await self.notifications.request_permissions()
                 _log(f"PERMISSION: notifications: {granted}")
+                if (
+                    from_user
+                    and not granted
+                    and self.page.platform in (
+                        ft.PagePlatform.ANDROID,
+                        ft.PagePlatform.IOS,
+                        ft.PagePlatform.MACOS,
+                    )
+                ):
+                    await self.notifications.open_settings()
+                elif from_user and not granted and self.page.web:
+                    self._toast(
+                        "Allow notifications for this site in your browser settings.",
+                        ok=False,
+                    )
             if self.page.platform == ft.PagePlatform.ANDROID:
                 exact = await self.notifications.request_exact_alarm_permission()
                 full_screen = await self.notifications.request_full_screen_intent_permission()
