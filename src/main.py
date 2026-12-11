@@ -11,10 +11,6 @@ from datetime import datetime, time, timedelta
 import flet as ft
 import flet_webview_all as fwa
 import flet_notifications as ftn
-try:
-    import tts
-except Exception:
-    tts = None
 
 
 # ============================================================
@@ -82,9 +78,6 @@ class SmartAlert:
 
     def __init__(self, page: ft.Page):
         self.page = page
-        self._tts = None
-        self._tts_initializing = False
-        self._tts_lock = asyncio.Lock()
         self._fallback_notifications = {}
         self.notifications = ftn.Notifications(on_tap=self._on_notification_tap)
 
@@ -955,68 +948,20 @@ class SmartAlert:
     # MANUAL VOICE TEST
     # ========================================================
 
-    async def initialize_tts(self):
-        async with self._tts_lock:
-            if (
-                self._tts is not None
-                and getattr(self._tts, "ready", False)
-            ):
-                return True
+    async def _speak_in_webview(self, spoken):
+        spoken = str(spoken or "").strip()
+        if not spoken:
+            return False
 
-            try:
-                _log("TTS: creating engine for manual test")
-                if tts is None or self.page.platform != ft.PagePlatform.ANDROID:
-                    raise RuntimeError("Native TTS is available only on Android")
-                self._tts = tts.TTS()
-
-                ready = await asyncio.to_thread(
-                    self._tts.wait_ready,
-                    10,
-                )
-
-                _log(
-                    f"TTS: ready={ready}; "
-                    f"status={getattr(self._tts, 'status', None)}; "
-                    f"error={getattr(self._tts, 'error', None)}"
-                )
-
-                return bool(ready)
-
-            except Exception as exc:
-                _log(
-                    f"TTS: initialization ERROR: {exc!r}\n"
-                    + traceback.format_exc()
-                )
-                self._tts = None
-                return False
-
-    async def _ensure_tts_ready(self):
-        if (
-            self._tts is not None
-            and getattr(self._tts, "ready", False)
-        ):
-            return True
-
-        return await self.initialize_tts()
-
-    def _speak_alert(self, spoken):
         try:
-            spoken = str(spoken or "").strip()
-
-            if (
-                not spoken
-                or self._tts is None
-                or not getattr(self._tts, "ready", False)
-            ):
-                return False
-
-            result = self._tts.speak(spoken)
-            _log(f"TTS: speak returned {result!r}")
-            return bool(result)
-
+            await self.webview.run_javascript(
+                f"window.speakText({json.dumps(spoken)});"
+            )
+            _log("TTS: speech sent to WebView speechSynthesis")
+            return True
         except Exception as exc:
             _log(
-                f"TTS: speech ERROR: {exc!r}\n"
+                f"TTS: WebView speech ERROR: {exc!r}\n"
                 + traceback.format_exc()
             )
             return False
@@ -1041,33 +986,14 @@ class SmartAlert:
     async def test_voice(self):
         await asyncio.sleep(1)
 
-        try:
-            ready = await self._ensure_tts_ready()
-
-            if ready:
-                success = self._speak_alert(
-                    "Voice test. Mathematics, in two minutes."
-                )
-
-                result = (
-                    "TTS READY\n\nSpeech request accepted."
-                    if success
-                    else (
-                        "TTS initialized, but speech failed.\n\n"
-                        f"Status: {getattr(self._tts, 'status', None)}\n"
-                        f"Error: {getattr(self._tts, 'error', None)}"
-                    )
-                )
-            else:
-                result = (
-                    "TTS NOT READY.\n\n"
-                    f"Status: {getattr(self._tts, 'status', None)}\n"
-                    f"Error: {getattr(self._tts, 'error', None)}"
-                )
-
-        except Exception as exc:
-            result = f"TTS TEST ERROR: {exc!r}"
-            _log(f"{result}\n{traceback.format_exc()}")
+        success = await self._speak_in_webview(
+            "Voice test. Mathematics, in two minutes."
+        )
+        result = (
+            "Speech request sent to Android WebView."
+            if success
+            else "Could not send speech to the WebView. Check the app log."
+        )
 
         try:
             self.page.show_dialog(
@@ -1123,8 +1049,7 @@ class SmartAlert:
     async def _on_notification_tap(self, event):
         text = (event.payload or "").strip()
         if text and self.page.platform == ft.PagePlatform.ANDROID:
-            if await self._ensure_tts_ready():
-                self._speak_alert(text)
+            await self._speak_in_webview(text)
         elif self.page.platform == ft.PagePlatform.WINDOWS:
             # Windows delivers recurring calendar schedules only once.
             await self.restore_alarms()
