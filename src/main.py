@@ -11,6 +11,7 @@ from datetime import datetime, time, timedelta
 import flet as ft
 import flet_webview_all as fwa
 import flet_notifications as ftn
+import flet_audio as fta
 
 
 # ============================================================
@@ -30,6 +31,7 @@ STORAGE_DIR.mkdir(parents=True, exist_ok=True)
 
 ALERTS_FILE = STORAGE_DIR / "alerts.txt"
 LOG_FILE = STORAGE_DIR / "debug.log"
+SETTINGS_FILE = STORAGE_DIR / "settings.json"
 
 
 # ============================================================
@@ -79,7 +81,34 @@ class SmartAlert:
     def __init__(self, page: ft.Page):
         self.page = page
         self._fallback_notifications = {}
+        self._android_alarm = None
+        self._last_handled_alarm_signature = None
+        self.settings = self._load_settings()
+        self.use_custom_sound = bool(self.settings.get("custom_sound", True))
+        self.theme_mode_name = self.settings.get("theme_mode", "system")
+        self.custom_sound_path = self.settings.get("custom_sound_path")
+        page.theme_mode = {
+            "dark": ft.ThemeMode.DARK,
+            "light": ft.ThemeMode.LIGHT,
+        }.get(self.theme_mode_name, ft.ThemeMode.SYSTEM)
+        self._showing_settings = False
         self.notifications = ftn.Notifications(on_tap=self._on_notification_tap)
+        self.custom_audio = fta.Audio(
+            context=fta.AudioContext(
+                focus=fta.AudioFocus.GAIN,
+                respect_silence=False,
+            )
+        )
+        page.services.append(self.custom_audio)
+        self.permission_handler = None
+        if self.page.platform == ft.PagePlatform.ANDROID:
+            try:
+                import flet_permission_handler as fph
+
+                self.permission_handler = fph.PermissionHandler()
+                page.services.append(self.permission_handler)
+            except Exception as exc:
+                _log(f"PERMISSION: could not register Android handler: {exc!r}")
 
         # ----------------------------------------------------
         # LOAD HTML
@@ -120,6 +149,7 @@ class SmartAlert:
 
             self.webview.javascript_channels = ["FletBridge"]
             self.webview.on_javascript_message = self.on_message
+            self.webview.on_page_finished = self._on_webview_page_finished
 
         except Exception as exc:
             _log(
@@ -145,44 +175,45 @@ class SmartAlert:
         # APP BAR
         # ----------------------------------------------------
 
+        self.app_title = ft.Text(
+            "Timetable Lesson Alert",
+            font_family="Roboto",
+            size=20,
+            weight=ft.FontWeight.BOLD,
+        )
+        self.settings_button = ft.IconButton(
+            icon=ft.Icons.SETTINGS,
+            tooltip="Settings",
+            on_click=self._toggle_settings,
+        )
         page.appbar = ft.AppBar(
             leading=ft.Image(
                 src="splash_android.png",
                 width=40,
                 height=40,
-                border_radius=ft.BorderRadius.all(30),
-                
+                border_radius=ft.BorderRadius.all(30)
             ),
-            title=ft.Text("Timetable Lesson Alert", font_family="Roboto", size=20, weight=ft.FontWeight.BOLD),
+            title=self.app_title,
             center_title=True,
             bgcolor=ft.Colors.BLUE,
-            actions=[
-                ft.IconButton(
-                    icon=ft.Icons.ALARM_ON,
-                    tooltip="Test notification and voice",
-                    icon_color=ft.Colors.GREEN,
-                    on_click=self._on_test_clicked,
-                ),
-                ft.IconButton(
-                    icon=ft.Icons.NOTIFICATIONS,
-                    tooltip="Request notification and alarm permissions",
-                    on_click=self._on_permissions_clicked,
-                ),
-            ],
+            actions=[self.settings_button],
         )
+        self.settings_view = self._build_settings_view()
+        self.settings_view.visible = False
 
-        page.add(self.webview)
+        page.add(self.webview, self.settings_view)
 
         _log("STARTUP: UI created successfully")
 
-        if self.page.platform in (
-            ft.PagePlatform.ANDROID,
-            ft.PagePlatform.IOS,
-        ):
-            self._start_task(self.request_permission, "permissions")
-
-        self._start_task(self.restore_alarms, "restore_alarms")
         page.on_app_lifecycle_state_change = self._on_lifecycle_change
+
+        if self.page.platform == ft.PagePlatform.ANDROID:
+            self._start_task(self._android_startup, "android_startup")
+            self._start_task(self.monitor_alarm_intents, "alarm_intent_monitor")
+        else:
+            if self.page.platform == ft.PagePlatform.IOS:
+                self._start_task(self.request_permission, "permissions")
+            self._start_task(self.restore_alarms, "restore_alarms")
 
         _log("STARTUP: SmartAlert initialized successfully")
 
@@ -234,6 +265,381 @@ class SmartAlert:
             lambda: self.request_permission(from_user=True),
             "manual_permissions",
         )
+
+    def _load_settings(self):
+        for path in (SETTINGS_FILE, STORAGE_DIR / "notification_settings.json"):
+            try:
+                value = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(value, dict):
+                    return value
+            except (OSError, ValueError, TypeError):
+                continue
+        return {}
+
+    def _save_settings(self):
+        try:
+            SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
+            temporary = SETTINGS_FILE.with_suffix(".tmp")
+            temporary.write_text(
+                json.dumps(self.settings, indent=2), encoding="utf-8"
+            )
+            temporary.replace(SETTINGS_FILE)
+        except OSError as exc:
+            _log(f"SETTINGS: save failed: {exc!r}")
+
+    def _toggle_settings(self, _):
+        self._showing_settings = not self._showing_settings
+        self.app_title.value = (
+            "Settings" if self._showing_settings else "Timetable Lesson Alert"
+        )
+        self.settings_button.icon = (
+            ft.Icons.ARROW_BACK if self._showing_settings else ft.Icons.SETTINGS
+        )
+        self.settings_button.tooltip = "Back" if self._showing_settings else "Settings"
+        self.webview.visible = not self._showing_settings
+        self.settings_view.visible = self._showing_settings
+        if self._showing_settings:
+            self._refresh_alarm_list()
+        self.page.update()
+
+    def _build_settings_view(self):
+        self.theme_dropdown = ft.Dropdown(
+            label="Appearance",
+            value=self.theme_mode_name,
+            options=[
+                ft.DropdownOption(key="system", text="System default"),
+                ft.DropdownOption(key="light", text="Light"),
+                ft.DropdownOption(key="dark", text="Dark"),
+            ],
+            on_select=self._on_theme_changed,
+        )
+        self.sound_switch = ft.Switch(
+            label="Play bundled notification sound (Android)",
+            value=self.use_custom_sound,
+            disabled=self.page.platform != ft.PagePlatform.ANDROID,
+            on_change=self._on_custom_sound_changed,
+        )
+        self.custom_sound_label = ft.Text(
+            pathlib.Path(self.custom_sound_path).name
+            if self.custom_sound_path
+            else "No custom sound uploaded"
+        )
+        return ft.Container(
+            expand=True,
+            padding=24,
+            content=ft.Column(
+                controls=[
+                    ft.Text("Notification settings", size=22, weight=ft.FontWeight.BOLD),
+                    ft.Text(
+                        "Test alerts and manage the permissions needed for class reminders."
+                    ),
+                    self.theme_dropdown,
+                    ft.FilledButton(
+                        "Test notification",
+                        icon=ft.Icons.NOTIFICATIONS_ACTIVE,
+                        on_click=self._on_test_clicked,
+                    ),
+                    ft.OutlinedButton(
+                        "Request permissions",
+                        icon=ft.Icons.SECURITY,
+                        on_click=self._on_permissions_clicked,
+                    ),
+                    ft.Divider(),
+                    ft.Text("Custom sound", size=18, weight=ft.FontWeight.BOLD),
+                    ft.OutlinedButton(
+                        "Upload sound file",
+                        icon=ft.Icons.UPLOAD_FILE,
+                        on_click=self._upload_custom_sound,
+                    ),
+                    self.custom_sound_label,
+                    ft.OutlinedButton(
+                        "Preview uploaded sound",
+                        icon=ft.Icons.PLAY_ARROW,
+                        on_click=self._preview_custom_sound,
+                    ),
+                   
+                    ft.Divider(),
+                    self.sound_switch,
+                    
+                    ft.Divider(),
+                    ft.Text("Manage alarms", size=18, weight=ft.FontWeight.BOLD),
+                    ft.Text("Choose individual alarms to clear, or remove them all."),
+                    self._build_alarm_list(),
+                    ft.OutlinedButton(
+                        "Clear selected alarms",
+                        icon=ft.Icons.DELETE_OUTLINE,
+                        on_click=self._on_clear_selected_clicked,
+                    ),
+                    ft.FilledButton(
+                        "Clear all alarms",
+                        icon=ft.Icons.DELETE_FOREVER,
+                        style=ft.ButtonStyle(bgcolor=ft.Colors.RED_700),
+                        on_click=self._on_clear_all_clicked,
+                    ),
+                ],
+                spacing=18,
+                scroll=ft.ScrollMode.AUTO,
+            ),
+        )
+
+    def _build_alarm_list(self):
+        self.alarm_checks = {}
+        self.alarm_list = ft.Column(spacing=4)
+        self._refresh_alarm_list()
+        return self.alarm_list
+
+    def _refresh_alarm_list(self):
+        if not hasattr(self, "alarm_list"):
+            return
+        records = self._load_records()
+        self.alarm_checks = {}
+        controls = []
+        for record in records:
+            when = record["class_time"].strftime("%a, %b %d at %H:%M")
+            label = f"{record['subject']} - {record.get('grade') or 'Class'} - {when}"
+            checkbox = ft.Checkbox(label=label, value=False)
+            self.alarm_checks[int(record["id"])] = checkbox
+            controls.append(checkbox)
+        if not controls:
+            controls.append(ft.Text("No scheduled alarms."))
+        self.alarm_list.controls = controls
+
+    def _on_clear_selected_clicked(self, _):
+        self._start_task(self._clear_selected_alarms, "clear_selected_alarms")
+
+    def _on_clear_all_clicked(self, _):
+        self._start_task(self._clear_all_alarms, "clear_all_alarms")
+
+    async def _clear_selected_alarms(self):
+        selected_ids = {
+            alarm_id for alarm_id, checkbox in self.alarm_checks.items()
+            if checkbox.value
+        }
+        if not selected_ids:
+            self._toast("Select one or more alarms first.", ok=False)
+            return
+        records = self._load_records()
+        remaining = []
+        removed = 0
+        for record in records:
+            if int(record["id"]) in selected_ids:
+                removed += 1
+            else:
+                remaining.append(record)
+        if not self._save_records(remaining):
+            self._toast("Could not save the alarm changes.", ok=False)
+            return
+        for record in records:
+            if int(record["id"]) in selected_ids:
+                await self._cancel_alarm(record["id"])
+        self._refresh_alarm_list()
+        self.page.update()
+        self._toast(f"Cleared {removed} alarm(s).")
+
+    async def _clear_all_alarms(self):
+        records = self._load_records()
+        if not self._save_records([]):
+            self._toast("Could not save the alarm changes.", ok=False)
+            return
+        for record in records:
+            await self._cancel_alarm(record["id"])
+        self._refresh_alarm_list()
+        self.page.update()
+        self._toast(f"Cleared all alarms ({len(records)} removed).")
+
+    def _on_custom_sound_changed(self, event):
+        self.use_custom_sound = bool(event.control.value)
+        self.settings["custom_sound"] = self.use_custom_sound
+        self._save_settings()
+        self._toast(
+            "Bundled Android notification sound enabled."
+            if self.use_custom_sound
+            else "Android default notification sound enabled."
+        )
+
+    def _on_theme_changed(self, event):
+        self.theme_mode_name = event.control.value or "system"
+        self.settings["theme_mode"] = self.theme_mode_name
+        self.page.theme_mode = {
+            "dark": ft.ThemeMode.DARK,
+            "light": ft.ThemeMode.LIGHT,
+        }.get(self.theme_mode_name, ft.ThemeMode.SYSTEM)
+        self._save_settings()
+        self.page.update()
+        self._start_task(self._apply_webview_theme, "apply_webview_theme")
+
+    async def _apply_webview_theme(self):
+        try:
+            await self.webview.run_javascript(
+                "(()=>{const mode=" + json.dumps(self.theme_mode_name) + ";"
+                "document.documentElement.dataset.theme=mode==='system'"
+                "?(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light'):mode;})()"
+            )
+        except Exception as exc:
+            _log(f"SETTINGS: WebView theme update failed: {exc!r}")
+
+    def _on_webview_page_finished(self, _):
+        self._start_task(self._apply_webview_theme, "apply_webview_theme")
+
+    async def _upload_custom_sound(self, _):
+        try:
+            files = await self.picker.pick_files(
+                dialog_title="Choose an alarm sound",
+                file_type=ft.FilePickerFileType.CUSTOM,
+                allowed_extensions=["mp3", "wav", "ogg", "m4a"],
+                allow_multiple=False,
+                with_data=True,
+            )
+            if not files:
+                return
+            selected = files[0]
+            data = getattr(selected, "bytes", None)
+            if not data and getattr(selected, "path", None):
+                data = pathlib.Path(selected.path).read_bytes()
+            if not data:
+                self._toast("Could not read the selected sound file.", ok=False)
+                return
+            if len(data) > 10 * 1024 * 1024:
+                self._toast("Choose a sound file smaller than 10 MB.", ok=False)
+                return
+            suffix = pathlib.Path(selected.name).suffix.lower()
+            if suffix not in (".mp3", ".wav", ".ogg", ".m4a"):
+                self._toast("Choose an MP3, WAV, OGG, or M4A sound file.", ok=False)
+                return
+            destination = STORAGE_DIR / f"custom_alarm{suffix}"
+            destination.write_bytes(data)
+            self.custom_sound_path = str(destination)
+            self.settings["custom_sound_path"] = self.custom_sound_path
+            self._save_settings()
+            self.custom_sound_label.value = selected.name
+            self.page.update()
+            self._toast("Custom sound uploaded and saved.")
+        except Exception as exc:
+            _log(f"SETTINGS: sound upload failed: {exc!r}\n{traceback.format_exc()}")
+            self._toast("Sound upload failed. Check debug.log.", ok=False)
+
+    def _preview_custom_sound(self, _):
+        self._start_task(self._play_custom_sound, "preview_custom_sound")
+
+    async def _play_custom_sound(self):
+        if not self.custom_sound_path:
+            self._toast("Upload a sound file first.", ok=False)
+            return False
+        try:
+            self.custom_audio.src = pathlib.Path(self.custom_sound_path).read_bytes()
+            await self.custom_audio.play()
+            return True
+        except Exception as exc:
+            _log(f"SETTINGS: sound preview failed: {exc!r}")
+            return False
+
+    async def _android_startup(self):
+        # Handle an alarm launch before opening permission settings so the
+        # lesson dialog is not delayed or hidden.
+        await self.check_for_alarm_intent()
+        await self.request_permission()
+        await self.restore_alarms()
+
+    async def monitor_alarm_intents(self):
+        while True:
+            await self.check_for_alarm_intent()
+            await asyncio.sleep(1)
+
+    def _get_android_alarm(self):
+        if self._android_alarm is None:
+            from flet_alarm import FletAlarm
+
+            self._android_alarm = FletAlarm()
+        return self._android_alarm
+
+    async def check_for_alarm_intent(self):
+        if self.page.platform != ft.PagePlatform.ANDROID:
+            return
+
+        try:
+            alarm = self._get_android_alarm()
+            intent = alarm.current_intent()
+            if intent is None or not intent.getBooleanExtra(
+                "is_alarm_trigger", False
+            ):
+                return
+
+            alarm_id = int(intent.getIntExtra("alarm_id", 0))
+            scheduled_at = intent.getStringExtra("scheduled_at_ms") or ""
+            signature = (alarm_id, str(scheduled_at))
+            if alarm_id <= 0 or signature == self._last_handled_alarm_signature:
+                return
+
+            self._last_handled_alarm_signature = signature
+            records = self._load_records()
+            record = next(
+                (item for item in records if int(item["id"]) == alarm_id),
+                None,
+            )
+
+            title = intent.getStringExtra("notification_title") or "Class reminder"
+            body = intent.getStringExtra("notification_body") or "Your lesson is starting."
+            subject = record.get("subject", title) if record else title
+            grade = record.get("grade", "") if record else ""
+
+            self.page.show_dialog(
+                ft.AlertDialog(
+                    modal=True,
+                    title=ft.Text("Time for class!"),
+                    content=ft.Text(
+                        f"{subject}"
+                        + (f"\nGrade: {grade}" if grade else "")
+                        + f"\n\n{body}"
+                    ),
+                    actions=[
+                        ft.TextButton(
+                            "Dismiss",
+                            on_click=lambda _: self.close_dialog(),
+                        )
+                    ],
+                )
+            )
+
+            if self.custom_sound_path:
+                await self._play_custom_sound()
+
+            try:
+                await self.notifications.show(
+                    id=alarm_id,
+                    title=title,
+                    body=body,
+                    options=self._alarm_notification_options(),
+                )
+            except Exception as exc:
+                _log(f"ALARM: notification display failed: {exc!r}")
+
+            alarm.clear_current_intent()
+
+            if record:
+                next_class = record["class_time"] + timedelta(days=7)
+                while next_class <= datetime.now():
+                    next_class += timedelta(days=7)
+                record["class_time"] = next_class
+                record["time"] = self._alarm_time(
+                    next_class,
+                    record["reminder_before"],
+                )
+                self._save_records(records)
+                await self._schedule_alarm(
+                    record["id"],
+                    record["time"],
+                    record["subject"],
+                    record["grade"],
+                    record.get("announcement", ""),
+                )
+
+            _log(f"ALARM: handled activity intent id={alarm_id}")
+
+        except Exception as exc:
+            _log(
+                f"ALARM: activity intent ERROR: {exc!r}\n"
+                + traceback.format_exc()
+            )
 
     # ========================================================
     # WEBVIEW -> PYTHON
@@ -345,13 +751,20 @@ class SmartAlert:
     # ========================================================
 
     async def _sync_and_report(self, lessons):
+        had_old_alarms = bool(self._load_records())
         scheduled, skipped = await self.sync_timetable(lessons)
         if scheduled == 0:
             self._toast("No new timetable alarms were registered. Check debug.log.", ok=False)
         elif skipped:
-            self._toast(f"{scheduled} lesson alerts set; {skipped} lesson(s) skipped.")
+            message = f"{scheduled} lesson alerts set; {skipped} lesson(s) skipped."
+            if had_old_alarms:
+                message += " Previous timetable alerts were replaced."
+            self._toast(message)
         else:
-            self._toast(f"{scheduled} lesson alerts set.")
+            message = f"{scheduled} lesson alerts set."
+            if had_old_alarms:
+                message += " Previous timetable alerts were replaced."
+            self._toast(message)
 
     async def sync_timetable(self, lessons):
         if not isinstance(lessons, list) or not lessons:
@@ -410,7 +823,7 @@ class SmartAlert:
                     record["time"],
                     record["subject"],
                     record["grade"],
-                    record.get("speech", ""),
+                    record.get("announcement", ""),
                 )
                 scheduled_records.append(record)
 
@@ -449,6 +862,7 @@ class SmartAlert:
             f"TIMETABLE: replacement complete; "
             f"scheduled={len(records)}, skipped={skipped}"
         )
+        self._refresh_alarm_list()
 
         return len(records), skipped
 
@@ -472,7 +886,9 @@ class SmartAlert:
             return None
 
         grade = self._clean(row.get("class") or row.get("grade"))
-        speech = self._clean(row.get("speech"))
+        announcement = self._clean(
+            row.get("announcement") or row.get("speech")
+        )
 
         reminder = self._to_int(
             row.get("reminder"),
@@ -490,7 +906,7 @@ class SmartAlert:
             "reminder_before": reminder,
             "subject": subject,
             "grade": grade,
-            "speech": speech,
+            "announcement": announcement,
         }
 
     # ========================================================
@@ -619,7 +1035,7 @@ class SmartAlert:
                     _log(f"STORAGE: malformed record: {line!r}")
                     continue
 
-                alarm_id, alarm, klass, reminder, subject, grade, speech = parts
+                alarm_id, alarm, klass, reminder, subject, grade, announcement = parts
 
                 records.append({
                     "id": int(alarm_id),
@@ -628,7 +1044,7 @@ class SmartAlert:
                     "reminder_before": int(reminder),
                     "subject": subject,
                     "grade": grade,
-                    "speech": speech,
+                    "announcement": announcement,
                 })
 
             except (ValueError, TypeError) as exc:
@@ -651,7 +1067,7 @@ class SmartAlert:
                         f"{record['reminder_before']}|"
                         f"{record['subject']}|"
                         f"{record['grade']}|"
-                        f"{record.get('speech', '')}\n"
+                        f"{record.get('announcement', '')}\n"
                     )
 
                 stream.flush()
@@ -684,7 +1100,7 @@ class SmartAlert:
         when,
         subject,
         grade,
-        speech="",
+        announcement="",
     ):
         if not isinstance(when, datetime):
             raise TypeError("Alarm time must be datetime")
@@ -696,13 +1112,9 @@ class SmartAlert:
 
         grade_text = f" for {grade}" if grade else ""
 
-        speech_text = str(speech or "").strip()
-        if not speech_text:
-            speech_text = (
-                f"{subject}"
-                + (f", {grade}" if grade else "")
-                + ", class starts now."
-            )
+        announcement_text = str(announcement or "").strip()
+        if not announcement_text:
+            announcement_text = f"Your {subject} class{grade_text} is starting now."
 
         title = f"Class Starting: {subject}"
         if grade:
@@ -713,7 +1125,7 @@ class SmartAlert:
         _log(
             f"ALARM: registering id={nt_id}; "
             f"time={when.isoformat()}; "
-            f"speech={speech_text!r}"
+            f"announcement={announcement_text!r}"
         )
 
         options = (
@@ -727,18 +1139,25 @@ class SmartAlert:
                 old_task.cancel()
             self._fallback_notifications[int(nt_id)] = asyncio.create_task(
                 self._run_foreground_reminder(
-                    int(nt_id), when, title, message, speech_text
+                    int(nt_id), when, title, message, announcement_text
                 )
+            )
+        elif self.page.platform == ft.PagePlatform.ANDROID:
+            self._get_android_alarm().set_alarm(
+                scheduled_time=when,
+                alarm_id=int(nt_id),
+                title=title,
+                message=message,
+                repeat_weekly=False,
             )
         else:
             weekly = self.page.platform in (
-                ft.PagePlatform.ANDROID,
                 ft.PagePlatform.IOS,
                 ft.PagePlatform.MACOS,
             )
             await self.notifications.schedule(
                 id=int(nt_id), when=when, title=title, body=message,
-                payload=speech_text, options=options,
+                payload=announcement_text, options=options,
                 match_components=(
                     ftn.DateTimeComponents.DAY_OF_WEEK_AND_TIME if weekly else None
                 ),
@@ -751,6 +1170,11 @@ class SmartAlert:
         task = self._fallback_notifications.pop(int(nt_id), None)
         if task:
             task.cancel()
+        if self.page.platform == ft.PagePlatform.ANDROID:
+            try:
+                self._get_android_alarm().cancel_alarm(int(nt_id))
+            except Exception as exc:
+                _log(f"ALARM: Android cancel failed id={nt_id}: {exc!r}")
         try:
             await self.notifications.cancel(int(nt_id))
             _log(f"NOTIFICATION: cancelled id={nt_id}")
@@ -759,15 +1183,27 @@ class SmartAlert:
                 f"ALARM: cancel ERROR id={nt_id}: {exc!r}"
             )
 
-    async def _run_foreground_reminder(self, nt_id, when, title, body, speech):
+    async def _run_foreground_reminder(self, nt_id, when, title, body, announcement):
         """Linux and web cannot persist scheduled notifications; notify while app runs."""
         try:
             while True:
                 delay = (when - datetime.now()).total_seconds()
                 if delay > 0:
                     await asyncio.sleep(delay)
+                self.page.show_dialog(
+                    ft.AlertDialog(
+                        modal=True,
+                        title=ft.Text(title),
+                        content=ft.Text(body),
+                        actions=[
+                            ft.TextButton("Dismiss", on_click=lambda _: self.close_dialog())
+                        ],
+                    )
+                )
+                if self.custom_sound_path:
+                    await self._play_custom_sound()
                 await self.notifications.show(
-                    id=nt_id, title=title, body=body, payload=speech
+                    id=nt_id, title=title, body=body, payload=announcement
                 )
                 when += timedelta(days=7)
         except asyncio.CancelledError:
@@ -775,19 +1211,25 @@ class SmartAlert:
         except Exception as exc:
             _log(f"FOREGROUND REMINDER failed id={nt_id}: {exc!r}")
 
-    @staticmethod
-    def _alarm_notification_options():
+    def _alarm_notification_options(self):
+        channel_id = (
+            "class_alerts_custom_sound_v2"
+            if self.use_custom_sound
+            else "class_alerts_default_sound_v2"
+        )
         return ftn.NotificationOptions(
             android=ftn.AndroidOptions(
                 full_screen_intent=True,
                 category=ftn.AndroidCategory.ALARM,
                 channel=ftn.NotificationChannel(
-                    id="class_alerts",
+                    id=channel_id,
                     name="Class alerts",
                     description="Scheduled timetable reminders",
                     importance=ftn.AndroidImportance.MAX,
+                    sound="alarmsound" if self.use_custom_sound else None,
                     play_sound=True,
                     enable_vibration=True,
+                    audio_attributes_usage=ftn.AndroidAudioAttributesUsage.ALARM,
                 ),
             )
         )
@@ -880,7 +1322,7 @@ class SmartAlert:
                     alarm_time,
                     record["subject"],
                     record["grade"],
-                    record.get("speech", ""),
+                    record.get("announcement", ""),
                 )
 
             except Exception as exc:
@@ -944,34 +1386,18 @@ class SmartAlert:
                 + traceback.format_exc()
             )
 
-    # ========================================================
-    # MANUAL VOICE TEST
-    # ========================================================
-
-    async def _speak_in_webview(self, spoken):
-        spoken = str(spoken or "").strip()
-        if not spoken:
-            return False
-
-        try:
-            await self.webview.run_javascript(
-                f"window.speakText({json.dumps(spoken)});"
-            )
-            _log("TTS: speech sent to WebView speechSynthesis")
-            return True
-        except Exception as exc:
-            _log(
-                f"TTS: WebView speech ERROR: {exc!r}\n"
-                + traceback.format_exc()
-            )
-            return False
-
     async def test_notification(self):
         body = "If you see this, notifications are working!"
         if self.page.web:
-            await self.notifications.request_permissions()
+            try:
+                await self.notifications.request_permissions()
+            except Exception as exc:
+                _log(f"PERMISSION: browser notification request failed: {exc!r}")
 
         sent = await self._send_notification(999, "Test Notification", body)
+
+        if sent and self.custom_sound_path:
+            await self._play_custom_sound()
 
         self._toast(
             "Test notification sent."
@@ -980,44 +1406,13 @@ class SmartAlert:
             ok=sent,
         )
 
-        if self.page.platform == ft.PagePlatform.ANDROID:
-            self._start_task(self.test_voice, "test_voice")
-
-    async def test_voice(self):
-        await asyncio.sleep(1)
-
-        success = await self._speak_in_webview(
-            "Voice test. Mathematics, in two minutes."
-        )
-        result = (
-            "Speech request sent to Android WebView."
-            if success
-            else "Could not send speech to the WebView. Check the app log."
-        )
-
-        try:
-            self.page.show_dialog(
-                ft.AlertDialog(
-                    title=ft.Text("Voice test"),
-                    content=ft.Text(result, selectable=True),
-                    actions=[
-                        ft.TextButton(
-                            "OK",
-                            on_click=lambda _: self.close_dialog(),
-                        )
-                    ],
-                )
-            )
-        except Exception as exc:
-            _log(f"TEST TTS: dialog ERROR: {exc!r}")
-
     # ========================================================
     # PERMISSIONS
     # ========================================================
 
     async def request_permission(self, from_user=False):
-        try:
-            if not self.page.web or from_user:
+        if not self.page.web or from_user:
+            try:
                 granted = await self.notifications.request_permissions()
                 _log(f"PERMISSION: notifications: {granted}")
                 if (
@@ -1035,27 +1430,74 @@ class SmartAlert:
                         "Allow notifications for this site in your browser settings.",
                         ok=False,
                     )
-            if self.page.platform == ft.PagePlatform.ANDROID:
-                exact = await self.notifications.request_exact_alarm_permission()
-                full_screen = await self.notifications.request_full_screen_intent_permission()
-                _log(f"PERMISSION: exact={exact}; full_screen={full_screen}")
+            except Exception as exc:
+                _log(f"PERMISSION: notification request failed: {exc!r}")
 
-        except Exception as exc:
-            _log(
-                f"PERMISSION: ERROR: {exc!r}\n"
-                + traceback.format_exc()
-            )
+        if self.page.platform == ft.PagePlatform.ANDROID:
+            try:
+                exact = await self.notifications.request_exact_alarm_permission()
+                _log(f"PERMISSION: exact alarm={exact}")
+            except Exception as exc:
+                _log(f"PERMISSION: exact alarm request failed: {exc!r}")
+            try:
+                full_screen = await self.notifications.request_full_screen_intent_permission()
+                _log(f"PERMISSION: full-screen intent={full_screen}")
+            except Exception as exc:
+                _log(f"PERMISSION: full-screen intent request failed: {exc!r}")
+
+            try:
+                import flet_permission_handler as fph
+
+                permission_handler = self.permission_handler
+                if permission_handler is None:
+                    raise RuntimeError("PermissionHandler service is unavailable")
+                for permission in (
+                    fph.Permission.SYSTEM_ALERT_WINDOW,
+                    fph.Permission.IGNORE_BATTERY_OPTIMIZATIONS,
+                ):
+                    try:
+                        status = await permission_handler.request(permission)
+                        _log(f"PERMISSION: {permission.name}={status.name}")
+                    except Exception as permission_error:
+                        _log(
+                            f"PERMISSION: {permission.name} request failed: "
+                            f"{permission_error!r}"
+                        )
+            except Exception as permission_error:
+                _log(
+                    "PERMISSION: Android special-permission handler "
+                    f"unavailable: {permission_error!r}"
+                )
 
     async def _on_notification_tap(self, event):
         text = (event.payload or "").strip()
-        if text and self.page.platform == ft.PagePlatform.ANDROID:
-            await self._speak_in_webview(text)
-        elif self.page.platform == ft.PagePlatform.WINDOWS:
+        if text:
+            self.page.show_dialog(
+                ft.AlertDialog(
+                    modal=True,
+                    title=ft.Text("Time for class!"),
+                    content=ft.Text(text),
+                    actions=[
+                        ft.TextButton(
+                            "Dismiss",
+                            on_click=lambda _: self.close_dialog(),
+                        )
+                    ],
+                )
+            )
+            if (
+                self.custom_sound_path
+                and self.page.platform != ft.PagePlatform.ANDROID
+            ):
+                await self._play_custom_sound()
+        if self.page.platform == ft.PagePlatform.WINDOWS:
             # Windows delivers recurring calendar schedules only once.
             await self.restore_alarms()
 
     async def _on_lifecycle_change(self, event):
         if event.state == ft.AppLifecycleState.RESUME:
+            if self.page.platform == ft.PagePlatform.ANDROID:
+                await self.check_for_alarm_intent()
             await self.restore_alarms()
 
 

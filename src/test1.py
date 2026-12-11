@@ -766,7 +766,6 @@ class ClassAlert:
                 "If you see this, notifications are working!",
             )
 
-            #self.TextToSpeech("This is a test notification. If you see this, notifications are working!")
             self.page.show_dialog(ft.SnackBar(
                 content=ft.Text(
                     "Test sent! Check your notification tray." if sent else "Test failed. Check Android notification settings."
@@ -776,7 +775,6 @@ class ClassAlert:
             print(f"Test notification sent: {sent}")
         except Exception as e:
             
-            #self.TextToSpeech("Error scheduling test notification")
             self.page.show_dialog(ft.SnackBar(
                 content=ft.Text(f"Error scheduling test notification: {e}"),
                 bgcolor=ft.Colors.RED_400,

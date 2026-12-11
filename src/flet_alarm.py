@@ -1,4 +1,5 @@
 import datetime
+import os
 import time
 import traceback
 
@@ -9,14 +10,12 @@ from jnius import autoclass, cast
 # CONSTANTS
 # ============================================================
 
-RECEIVER_CLASS = "org.digielimu.classalert.AlarmReceiver"
-ACTION_PREFIX = "com.zaimtech.CLASS_ALERT_ALARM_V2_"
+ACTION_PREFIX = "org.digielimu.classalert.CLASS_ALERT_ALARM_"
 
 EXTRA_ALARM_ID = "alarm_id"
 EXTRA_NOTIFICATION_ID = "notification_id"
 EXTRA_NOTIFICATION_TITLE = "notification_title"
 EXTRA_NOTIFICATION_BODY = "notification_body"
-EXTRA_SPEECH_TEXT = "speech_text"
 EXTRA_SCHEDULED_AT_MS = "scheduled_at_ms"
 EXTRA_REPEAT_WEEKLY = "repeat_weekly"
 
@@ -44,24 +43,30 @@ def _log_exception(label, exc):
 # ANDROID APPLICATION CONTEXT
 # ============================================================
 
-def _get_application_context():
-    """Obtain the Android application context."""
-    ActivityThread = autoclass("android.app.ActivityThread")
-    application = ActivityThread.currentApplication()
-
-    if application is None:
-        raise RuntimeError(
-            "Android currentApplication() returned None."
-        )
-
-    context = application.getApplicationContext()
-
-    if context is None:
-        raise RuntimeError(
-            "Android returned a null application context."
-        )
-
-    return cast("android.content.Context", context)
+def _get_activity():
+    """Get Flet's current Android Activity (the alarm launch target)."""
+    names = [
+        os.environ.get("MAIN_ACTIVITY_HOST_CLASS_NAME"),
+        "org.flet.app.FletActivity",
+        "org.kivy.android.PythonActivity",
+        "org.renpy.android.PythonActivity",
+    ]
+    attempted = set()
+    for name in names:
+        if not name or name in attempted:
+            continue
+        attempted.add(name)
+        try:
+            host = autoclass(name)
+            raw_activity = host.mActivity
+            if raw_activity is not None:
+                return cast("android.app.Activity", raw_activity)
+        except Exception as exc:
+            _log(f"Activity host {name!r} unavailable: {exc}")
+    raise RuntimeError(
+        "Flet Android Activity is unavailable; "
+        "MAIN_ACTIVITY_HOST_CLASS_NAME was not resolved."
+    )
 
 
 # ============================================================
@@ -90,7 +95,8 @@ class FletAlarm:
 
             _log("Android framework classes loaded")
 
-            self.context = _get_application_context()
+            self.activity = _get_activity()
+            self.context = self.activity
             self.package_name = str(self.context.getPackageName())
 
             service = self.context.getSystemService(
@@ -182,14 +188,15 @@ class FletAlarm:
         alarm_id,
         title=None,
         message=None,
-        speech_text=None,
         scheduled_at_ms=None,
         repeat_weekly=True,
     ):
         alarm_id = int(alarm_id)
-        intent = self.Intent()
-
-        intent.setClassName(self.context, RECEIVER_CLASS)
+        intent = self.Intent(self.activity, self.activity.getClass())
+        intent.addFlags(int(self.Intent.FLAG_ACTIVITY_NEW_TASK))
+        intent.addFlags(int(self.Intent.FLAG_ACTIVITY_CLEAR_TOP))
+        intent.addFlags(int(self.Intent.FLAG_ACTIVITY_SINGLE_TOP))
+        intent.setPackage(self.package_name)
         intent.setAction(f"{ACTION_PREFIX}{alarm_id}")
 
         intent.putExtra(EXTRA_ALARM_ID, alarm_id)
@@ -201,9 +208,6 @@ class FletAlarm:
         if message is not None:
             intent.putExtra(EXTRA_NOTIFICATION_BODY, str(message))
 
-        if speech_text is not None:
-            intent.putExtra(EXTRA_SPEECH_TEXT, str(speech_text))
-
         if scheduled_at_ms is not None:
             # Sent as a String: Pyjnius can mis-type large integers
             # (millisecond timestamps overflow a Java int). The Kotlin
@@ -214,6 +218,7 @@ class FletAlarm:
             )
 
         intent.putExtra(EXTRA_REPEAT_WEEKLY, bool(repeat_weekly))
+        intent.putExtra("is_alarm_trigger", True)
         return intent
 
     def _get_pending_intent(
@@ -223,7 +228,6 @@ class FletAlarm:
         no_create=False,
         title=None,
         message=None,
-        speech_text=None,
         scheduled_at_ms=None,
         repeat_weekly=True,
     ):
@@ -231,12 +235,11 @@ class FletAlarm:
             alarm_id=alarm_id,
             title=title,
             message=message,
-            speech_text=speech_text,
             scheduled_at_ms=scheduled_at_ms,
             repeat_weekly=repeat_weekly,
         )
 
-        return self.PendingIntent.getBroadcast(
+        return self.PendingIntent.getActivity(
             self.context,
             int(alarm_id),
             intent,
@@ -245,6 +248,26 @@ class FletAlarm:
                 no_create=no_create,
             ),
         )
+
+    def current_intent(self):
+        """Return the current Flet Activity intent, if an alarm launched it."""
+        return self.activity.getIntent()
+
+    def clear_current_intent(self):
+        """Remove alarm extras after Python has handled the launch."""
+        intent = self.current_intent()
+        if intent is None:
+            return
+        for key in (
+            "is_alarm_trigger",
+            EXTRA_ALARM_ID,
+            EXTRA_NOTIFICATION_ID,
+            EXTRA_NOTIFICATION_TITLE,
+            EXTRA_NOTIFICATION_BODY,
+            EXTRA_SCHEDULED_AT_MS,
+            EXTRA_REPEAT_WEEKLY,
+        ):
+            intent.removeExtra(key)
 
     # ========================================================
     # ALARM-CLOCK STYLE SCHEDULING
@@ -308,7 +331,6 @@ class FletAlarm:
         alarm_id,
         title="Class Reminder",
         message="Check your timetable.",
-        speech_text="",
         repeat_weekly=True,
     ):
         if not isinstance(scheduled_time, datetime.datetime):
@@ -339,7 +361,6 @@ class FletAlarm:
             update=True,
             title=title,
             message=message,
-            speech_text=speech_text,
             scheduled_at_ms=trigger_ms,
             repeat_weekly=repeat_weekly,
         )
@@ -383,6 +404,33 @@ class FletAlarm:
             if pending_intent is not None:
                 self.alarm_manager.cancel(pending_intent)
                 pending_intent.cancel()
+
+            # Older builds scheduled a broadcast to the native receiver.
+            # Cancel those PendingIntents too when replacing or clearing alarms.
+            try:
+                receiver_intent = self.Intent()
+                receiver_intent.setClassName(
+                    self.package_name,
+                    "org.digielimu.classalert.AlarmReceiver",
+                )
+                legacy_prefixes = (
+                    ACTION_PREFIX,
+                    "com.zaimtech.CLASS_ALERT_ALARM_V2_",
+                    "com.zaimtech.CLASS_ALERT_ALARM_",
+                )
+                for prefix in legacy_prefixes:
+                    receiver_intent.setAction(f"{prefix}{alarm_id}")
+                    legacy_pending = self.PendingIntent.getBroadcast(
+                        self.context,
+                        alarm_id,
+                        receiver_intent,
+                        self._pending_intent_flags(no_create=True),
+                    )
+                    if legacy_pending is not None:
+                        self.alarm_manager.cancel(legacy_pending)
+                        legacy_pending.cancel()
+            except Exception as legacy_error:
+                _log(f"Legacy broadcast cancellation skipped: {legacy_error}")
 
             manager = self.context.getSystemService(
                 self.Context.NOTIFICATION_SERVICE
@@ -467,7 +515,6 @@ def fire_receiver_now():
         alarm_id=DIRECT_TEST_ID,
         title="Direct trigger test",
         message="The receiver was triggered directly.",
-        speech_text="Direct trigger test. If you hear this, the receiver and voice work.",
         scheduled_at_ms=int(time.time() * 1000),
         repeat_weekly=False,
     )
@@ -492,7 +539,6 @@ def schedule_native_test(seconds=20):
         TEST_ALARM_ID,
         title="Native alarm test",
         message="If you see this, the receiver ran.",
-        speech_text="Native alarm test. Teacher, in two minutes go to class.",
         repeat_weekly=False,
     )
 

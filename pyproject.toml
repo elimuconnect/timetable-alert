@@ -10,6 +10,8 @@ authors = [
 dependencies = [
     "flet==1.1.4",
     "flet-notifications==1.1.4",
+    "flet-audio",
+    "flet-permission-handler",
     "plyer",
     "flet-webview-all",
 ]
@@ -30,22 +32,22 @@ copyright = "Copyright (C) 2026 by Digi Elimu"
 [tool.flet.app]
 path = "src"
 
-[tool.flet.flutter.pubspec.dependency_overrides]
-jni = "1.2.0"
-
 [tool.flet.android]
 dependencies = ["pyjnius==1.7.0"]
+res_dir = "android_res"
+
+[tool.flet.flutter.pubspec.dependency_overrides]
+jni = "1.2.0"
 
 [tool.flet.android.permission]
 "android.permission.POST_NOTIFICATIONS" = true
 "android.permission.SCHEDULE_EXACT_ALARM" = true
 "android.permission.USE_FULL_SCREEN_INTENT" = true
+"android.permission.SYSTEM_ALERT_WINDOW" = true
+"android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" = true
+"android.permission.WAKE_LOCK" = true
 "android.permission.VIBRATE" = true
 "android.permission.RECEIVE_BOOT_COMPLETED" = true
-
-[tool.flet.android.queries]
-[[tool.flet.android.queries.intent]]
-action = "android.intent.action.TTS_SERVICE"
 
 [tool.flet.splash]
 color = "#ffffff"

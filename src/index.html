@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Smart Timetable Voice Alert</title>
+<title>Smart Timetable Lesson Alert</title>
 <style>
 *{box-sizing:border-box}
 :root{font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:#172033;background:#eef4fb}
@@ -48,6 +48,16 @@ th{background:#e9f2ff}
 .alert-time{font-weight:bold}
 .next-countdown{margin-top:8px;font-weight:bold}
 .timing-source{margin-top:10px;padding:10px;background:#f4f8fc;border-radius:7px;font-size:13px;color:#555}
+html[data-theme="dark"],html[data-theme="dark"] body{background:#101827;color:#e5edf8}
+html[data-theme="dark"] body{background:linear-gradient(145deg,#101827,#172338 55%,#111d30)}
+html[data-theme="dark"] h3,html[data-theme="dark"] label{color:#e1e9f5}
+html[data-theme="dark"] .form-grid,html[data-theme="dark"] .monitor-box,html[data-theme="dark"] .lesson-card,html[data-theme="dark"] #scheduleContainer,html[data-theme="dark"] #editor,html[data-theme="dark"] #alertLog,html[data-theme="dark"] #status{background:#1d2a3d;color:#e5edf8;border-color:#35465f}
+html[data-theme="dark"] input[type="text"]{background:#111c2c;color:#f2f6fc;border-color:#465a75}
+html[data-theme="dark"] th{background:#263953;color:#f2f6fc}
+html[data-theme="dark"] td{border-color:#52617a}
+html[data-theme="dark"] .schedule-day{background:#263953}
+html[data-theme="dark"] .monitor-title,html[data-theme="dark"] .small,html[data-theme="dark"] .lesson-meta,html[data-theme="dark"] .timing-source{color:#bdc9da}
+html[data-theme="dark"] .timing-source{background:#263953}
 @media(max-width:700px){
 body{padding:10px}
 .header{min-height:96px;padding:16px 18px;border-radius:17px}
@@ -3030,7 +3040,7 @@ function buildTeacherSchedule() {
         Reminder:
           2,
 
-        Speech:
+        Announcement:
           buildAnnouncement(
             lesson
           )
@@ -4092,149 +4102,6 @@ function announceLesson(lesson) {
   const message = buildAnnouncement(lesson);
 
 
-  console.log(
-    " SPEAK:",
-    message
-  );
-
-
-  /* ============================================================
-     AUTOMATIC SPEECH
-     ============================================================ */
-
-  if (
-    "speechSynthesis" in window &&
-    typeof SpeechSynthesisUtterance !==
-      "undefined"
-  ) {
-
-    const speakNow =
-      function() {
-
-        try {
-
-          window.speechSynthesis.cancel();
-
-          window.speechSynthesis.resume();
-
-
-          const voiceMessage =
-            new SpeechSynthesisUtterance(
-              message
-            );
-
-
-          voiceMessage.lang =
-            "en-US";
-
-          voiceMessage.rate =
-            0.95;
-
-          voiceMessage.pitch =
-            1;
-
-          voiceMessage.volume =
-            1;
-
-
-          voiceMessage.onstart =
-            function() {
-
-              console.log(
-                " AUTOMATIC VOICE STARTED:",
-                message
-              );
-
-            };
-
-
-          voiceMessage.onend =
-            function() {
-
-              console.log(
-                " AUTOMATIC VOICE FINISHED"
-              );
-
-            };
-
-
-          voiceMessage.onerror =
-            function(event) {
-
-              console.error(
-                " AUTOMATIC VOICE ERROR:",
-                event.error
-              );
-
-            };
-
-
-          window.speechSynthesis.speak(
-            voiceMessage
-          );
-
-
-          console.log(
-            " SPEECH REQUEST SENT"
-          );
-
-        } catch (error) {
-
-          console.error(
-            " SPEECH EXCEPTION:",
-            error
-          );
-
-        }
-
-      };
-
-
-    /* First attempt */
-    speakNow();
-
-
-    /*
-       Second attempt after a short delay.
-       Some Android WebViews need the speech
-       engine to be resumed after the first call.
-    */
-
-    setTimeout(
-      function() {
-
-        if (
-          window.speechSynthesis.speaking
-        ) {
-
-          console.log(
-            " Speech is already running."
-          );
-
-          return;
-
-        }
-
-        console.log(
-          " RETRYING AUTOMATIC SPEECH..."
-        );
-
-        speakNow();
-
-      },
-      500
-    );
-
-
-  } else {
-
-    console.error(
-      " Speech synthesis is not available."
-    );
-
-  }
-
-
   /* ============================================================
      BROWSER NOTIFICATION
      ============================================================ */
@@ -4272,56 +4139,6 @@ function announceLesson(lesson) {
 
 
   
-/* ============================================================
-   SPEAK
-   ============================================================ */
-
-function speakText(
-  text
-) {
-
-  if (
-    !("speechSynthesis" in window)
-  ) {
-
-    alert(
-      "Sorry, your browser does not support speech synthesis."
-    );
-
-    return;
-
-  }
-
-
-  speechSynthesis.cancel();
-
-
-  const message =
-    new SpeechSynthesisUtterance(
-      text
-    );
-
-
-  message.lang =
-    "en-US";
-
-
-  message.rate =
-    0.95;
-
-
-  message.pitch =
-    1;
-
-
-  speechSynthesis.speak(
-    message
-  );
-
-}
-
-
-
 /* ============================================================
    BROWSER NOTIFICATION
    ============================================================ */
