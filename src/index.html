@@ -60,10 +60,7 @@ button{width:100%}
 </head>
 <body>
 <div class="container">
-<div class="header">  
-<img id="logo" src="assets/splash_android.png" alt="Smart Timetable logo">
-<div class="brand-copy"><h2>Smart Timetable Voice Alert</h2></div>
-</div>
+
 
 <div class="form-grid">
   <div>
@@ -3035,8 +3032,7 @@ function buildTeacherSchedule() {
 
         Speech:
           buildAnnouncement(
-            lesson,
-            2
+            lesson
           )
 
       })
@@ -4051,12 +4047,37 @@ function checkTimetable() {
 
 
 
-function buildAnnouncement(lesson, minutes) {
-  return "Teacher " +
-         teacherFullName +
-         ", in " + minutes +
-         " minutes go to " +
-         lesson.lesson;
+function buildAnnouncement(lesson) {
+  const rawTeacher =
+    String(teacherFullName || "").trim();
+
+  const teacherAddress =
+    /^(mr|mrs|ms|miss|dr)\.?\s/i.test(rawTeacher)
+      ? rawTeacher
+      : "Mr. " + (rawTeacher || "Teacher");
+
+  const lessonText =
+    String(lesson.lesson || "").trim();
+
+  const classMatch =
+    lessonText.match(/^(.*?)\s+(\d+[a-z][a-z0-9/-]*)$/i);
+
+  const subject =
+    classMatch ? classMatch[1].trim() : lessonText;
+
+  const className =
+    lesson.grade ||
+    lesson.class ||
+    (classMatch ? "Grade " + classMatch[2].toUpperCase() : "");
+
+  if (className) {
+    return teacherAddress +
+      ", please attend to " + className +
+      " for " + subject + ".";
+  }
+
+  return teacherAddress +
+    ", please attend to " + lessonText + ".";
 }
 
 function announceLesson(lesson) {
@@ -4068,7 +4089,7 @@ function announceLesson(lesson) {
      Do NOT run cleanLessonText() again here.
   */
 
-  const message = buildAnnouncement(lesson, 2);
+  const message = buildAnnouncement(lesson);
 
 
   console.log(

@@ -153,7 +153,14 @@ class SmartAlert:
         # ----------------------------------------------------
 
         page.appbar = ft.AppBar(
-            title=ft.Text("Timetable Lesson Alert"),
+            leading=ft.Image(
+                src="splash_android.png",
+                width=40,
+                height=40,
+                border_radius=ft.BorderRadius.all(30),
+                
+            ),
+            title=ft.Text("Timetable Lesson Alert", font_family="Roboto", size=20, weight=ft.FontWeight.BOLD),
             center_title=True,
             bgcolor=ft.Colors.BLUE,
             actions=[

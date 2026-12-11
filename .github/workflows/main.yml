@@ -31,38 +31,37 @@ jobs:
             artifact_path: "build/apk"
             needs_linux_deps: false
 
-          # Enable later after APK is working
-          # - name: aab
-          #   runner: ubuntu-latest
-          #   build_cmd: "flet build aab"
-          #   artifact_path: "build/aab"
-          #   needs_linux_deps: false
+          - name: aab
+            runner: ubuntu-latest
+            build_cmd: "flet build aab"
+            artifact_path: "build/aab"
+            needs_linux_deps: false
 
           # -------- Desktop --------
-          # - name: linux
-          #   runner: ubuntu-latest
-          #   build_cmd: "flet build linux"
-          #   artifact_path: "build/linux"
-          #   needs_linux_deps: true
+          - name: linux
+            runner: ubuntu-latest
+            build_cmd: "flet build linux"
+            artifact_path: "build/linux"
+            needs_linux_deps: true
 
-          # - name: windows
-          #   runner: windows-latest
-          #   build_cmd: "flet build windows"
-          #   artifact_path: "build/windows"
-          #   needs_linux_deps: false
+          - name: windows
+            runner: windows-latest
+            build_cmd: "flet build windows"
+            artifact_path: "build/windows"
+            needs_linux_deps: false
 
-          # - name: macos
-          #   runner: macos-26
-          #   build_cmd: "flet build macos"
-          #   artifact_path: "build/macos"
-          #   needs_linux_deps: false
+          - name: macos
+            runner: macos-latest
+            build_cmd: "flet build macos"
+            artifact_path: "build/macos"
+            needs_linux_deps: false
 
           # -------- iOS --------
-          # - name: ipa
-          #   runner: macos-26
-          #   build_cmd: "flet build ipa"
-          #   artifact_path: "build/ipa"
-          #   needs_linux_deps: false
+          - name: ipa
+            runner: macos-latest
+            build_cmd: "flet build ipa"
+            artifact_path: "build/ipa"
+            needs_linux_deps: false
 
           # -------- Web --------
           - name: web
