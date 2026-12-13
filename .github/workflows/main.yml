@@ -2,10 +2,6 @@ name: Build Flet App
 
 on:
   push:
-    branches:
-      - "**"
-    tags:
-      - "v*"
   pull_request:
   workflow_dispatch:
 
@@ -25,51 +21,55 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Desktop
+          # -------- Desktop --------
           - name: linux
             runner: ubuntu-latest
-            build_cmd: flet build linux
+            build_cmd: "flet build linux"
             artifact_path: build/linux
             needs_linux_deps: true
+
           - name: macos
             runner: macos-26
-            build_cmd: flet build macos
+            build_cmd: "flet build macos"
             artifact_path: build/macos
             needs_linux_deps: false
+
           - name: windows
             runner: windows-latest
-            build_cmd: flet build windows
+            build_cmd: "flet build windows"
             artifact_path: build/windows
             needs_linux_deps: false
 
-          # Android
+          # -------- Android --------
           - name: aab
             runner: ubuntu-latest
-            build_cmd: flet build aab
+            build_cmd: "flet build aab"
             artifact_path: build/aab
             needs_linux_deps: false
+
           - name: apk
             runner: ubuntu-latest
-            build_cmd: flet build apk
+            build_cmd: "flet build apk"
             artifact_path: build/apk
             needs_linux_deps: false
 
-          # iOS
+          # -------- iOS --------
           - name: ipa
             runner: macos-26
-            build_cmd: flet build ipa
+            build_cmd: "flet build ipa"
             artifact_path: build/ipa
             needs_linux_deps: false
+
           - name: ios-simulator
             runner: macos-26
-            build_cmd: flet build ios-simulator
+            build_cmd: "flet build ios-simulator"
             artifact_path: build/ios-simulator
             needs_linux_deps: false
 
-          # Web - GitHub Pages is served from a repository subpath.
+          # -------- Web --------
           - name: web
             runner: ubuntu-latest
-            build_cmd: flet build web
+            build_cmd: "flet build web"
             artifact_path: build/web
             needs_linux_deps: false
 
@@ -94,18 +94,20 @@ jobs:
       - name: Accept Android licenses
         if: matrix.name == 'apk' || matrix.name == 'aab'
         shell: bash
-        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses || true
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses || true
 
-      - name: Add Maven Central for Android Gradle plugins
+      - name: Prepare Android notification sound
         if: matrix.name == 'apk' || matrix.name == 'aab'
         shell: bash
         run: |
-          mkdir -p "$HOME/.gradle/init.d"
-          cat > "$HOME/.gradle/init.d/maven-central.gradle" <<'EOF'
-          gradle.beforeSettings { settings ->
-              settings.pluginManagement.repositories.mavenCentral()
+          test -s src/assets/alarmsound.mp3 || {
+            echo "ERROR: src/assets/alarmsound.mp3 is missing or empty"
+            exit 1
           }
-          EOF
+          mkdir -p android_res/raw
+          cp src/assets/alarmsound.mp3 android_res/raw/alarmsound.mp3
+          test -s android_res/raw/alarmsound.mp3
 
       - name: Build app
         shell: bash
@@ -117,7 +119,7 @@ jobs:
             else
               BASE_URL="/$REPO_NAME/"
             fi
-            uv run ${{ matrix.build_cmd }} --base-url "$BASE_URL" --route-url-strategy hash --yes --verbose
+            uv run ${{ matrix.build_cmd }} --base-url "$BASE_URL" --yes --verbose
           else
             uv run ${{ matrix.build_cmd }} --yes --verbose
           fi
@@ -130,105 +132,27 @@ jobs:
           if-no-files-found: error
           overwrite: false
 
-      - name: Upload GitHub Pages artifact
+      - name: Upload web app for GitHub Pages
         if: matrix.name == 'web'
         uses: actions/upload-pages-artifact@v4
         with:
           path: build/web
-          name: github-pages
 
-  deploy:
+  deploy-pages:
     name: Deploy web app to GitHub Pages
     if: github.event_name != 'pull_request' && github.ref_name == github.event.repository.default_branch
     needs: build
     runs-on: ubuntu-latest
-    permissions:
-      pages: write
-      id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
+    permissions:
+      pages: write
+      id-token: write
     steps:
       - name: Configure GitHub Pages
         uses: actions/configure-pages@v5
 
-      - name: Deploy GitHub Pages artifact
+      - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
-
-  release:
-    name: Create versioned release
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: build
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v6
-
-      - name: Validate release tag against project version
-        id: version
-        shell: bash
-        run: |
-          PROJECT_VERSION="$(python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
-          TAG_VERSION="${GITHUB_REF_NAME#v}"
-          if [ "$TAG_VERSION" != "$PROJECT_VERSION" ]; then
-            echo "Tag v$TAG_VERSION does not match pyproject.toml version $PROJECT_VERSION" >&2
-            exit 1
-          fi
-          echo "value=$PROJECT_VERSION" >> "$GITHUB_OUTPUT"
-
-      - name: Download Linux build
-        uses: actions/download-artifact@v7
-        with:
-          name: linux-build-artifact
-          path: release-files/linux
-      - name: Download macOS build
-        uses: actions/download-artifact@v7
-        with:
-          name: macos-build-artifact
-          path: release-files/macos
-      - name: Download Windows build
-        uses: actions/download-artifact@v7
-        with:
-          name: windows-build-artifact
-          path: release-files/windows
-      - name: Download Android App Bundle
-        uses: actions/download-artifact@v7
-        with:
-          name: aab-build-artifact
-          path: release-files/aab
-      - name: Download Android APK
-        uses: actions/download-artifact@v7
-        with:
-          name: apk-build-artifact
-          path: release-files/apk
-      - name: Download iOS IPA
-        uses: actions/download-artifact@v7
-        with:
-          name: ipa-build-artifact
-          path: release-files/ipa
-      - name: Download iOS Simulator build
-        uses: actions/download-artifact@v7
-        with:
-          name: ios-simulator-build-artifact
-          path: release-files/ios-simulator
-
-      - name: Package release builds
-        shell: bash
-        env:
-          VERSION: ${{ steps.version.outputs.value }}
-        run: |
-          mkdir -p release-assets
-          for platform in linux macos windows aab apk ipa ios-simulator; do
-            (cd "release-files/$platform" && zip -qr "../../release-assets/zaim-tech-exif-${VERSION}-${platform}.zip" .)
-          done
-
-      - name: Publish GitHub release
-        uses: softprops/action-gh-release@v3
-        with:
-          tag_name: ${{ github.ref_name }}
-          name: Zaim Tech EXIF v${{ steps.version.outputs.value }}
-          generate_release_notes: true
-          files: release-assets/*.zip
