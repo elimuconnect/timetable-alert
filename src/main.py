@@ -82,6 +82,7 @@ class SmartAlert:
         self.page = page
         self._fallback_notifications = {}
         self._android_alarm = None
+        self._android_alarm_retry_after = 0.0
         self._last_handled_alarm_signature = None
         self.settings = self._load_settings()
         self.use_custom_sound = bool(self.settings.get("custom_sound", True))
@@ -546,10 +547,15 @@ class SmartAlert:
             await asyncio.sleep(1)
 
     def _get_android_alarm(self):
-        if self._android_alarm is None:
+        now = asyncio.get_running_loop().time()
+        if self._android_alarm is None or (
+            not getattr(self._android_alarm, "ready", False)
+            and now >= self._android_alarm_retry_after
+        ):
             from flet_alarm import FletAlarm
 
             self._android_alarm = FletAlarm()
+            self._android_alarm_retry_after = now + 5.0
         return self._android_alarm
 
     async def check_for_alarm_intent(self):
@@ -1143,13 +1149,15 @@ class SmartAlert:
                 )
             )
         elif self.page.platform == ft.PagePlatform.ANDROID:
-            self._get_android_alarm().set_alarm(
+            alarm_set = self._get_android_alarm().set_alarm(
                 scheduled_time=when,
                 alarm_id=int(nt_id),
                 title=title,
                 message=message,
                 repeat_weekly=False,
             )
+            if not alarm_set:
+                raise RuntimeError("Android alarm bridge could not schedule the alarm")
         else:
             weekly = self.page.platform in (
                 ft.PagePlatform.IOS,
