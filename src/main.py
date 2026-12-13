@@ -102,7 +102,15 @@ class SmartAlert:
         )
         page.services.append(self.custom_audio)
         self.permission_handler = None
-        if self.page.platform == ft.PagePlatform.ANDROID:
+        if (
+            self.page.web
+            or self.page.platform
+            in (
+                ft.PagePlatform.ANDROID,
+                ft.PagePlatform.IOS,
+                ft.PagePlatform.WINDOWS,
+            )
+        ):
             try:
                 import flet_permission_handler as fph
 
@@ -1419,63 +1427,76 @@ class SmartAlert:
     # ========================================================
 
     async def request_permission(self, from_user=False):
-        if not self.page.web or from_user:
+        handler_platform = (
+            self.page.web
+            or self.page.platform
+            in (
+                ft.PagePlatform.ANDROID,
+                ft.PagePlatform.IOS,
+                ft.PagePlatform.WINDOWS,
+            )
+        )
+
+        if handler_platform and self.permission_handler is not None:
             try:
-                granted = await self.notifications.request_permissions()
-                _log(f"PERMISSION: notifications: {granted}")
-                if (
-                    from_user
-                    and not granted
-                    and self.page.platform in (
-                        ft.PagePlatform.ANDROID,
-                        ft.PagePlatform.IOS,
-                        ft.PagePlatform.MACOS,
-                    )
-                ):
-                    await self.notifications.open_settings()
+                import flet_permission_handler as fph
+
+                notification_status = await self.permission_handler.request(
+                    fph.Permission.NOTIFICATION
+                )
+                granted = (
+                    notification_status is not None
+                    and notification_status.name in ("GRANTED", "PROVISIONAL")
+                )
+                _log(f"PERMISSION: notifications={notification_status}")
+                if from_user and not granted and not self.page.web:
+                    await self.permission_handler.open_app_settings()
                 elif from_user and not granted and self.page.web:
                     self._toast(
                         "Allow notifications for this site in your browser settings.",
                         ok=False,
                     )
             except Exception as exc:
+                _log(f"PERMISSION: handler notification request failed: {exc!r}")
+        elif not self.page.web or from_user:
+            # macOS and Linux are not supported by flet-permission-handler.
+            try:
+                granted = await self.notifications.request_permissions()
+                _log(f"PERMISSION: notifications: {granted}")
+                if from_user and not granted:
+                    await self.notifications.open_settings()
+            except Exception as exc:
                 _log(f"PERMISSION: notification request failed: {exc!r}")
 
         if self.page.platform == ft.PagePlatform.ANDROID:
-            try:
-                exact = await self.notifications.request_exact_alarm_permission()
-                _log(f"PERMISSION: exact alarm={exact}")
-            except Exception as exc:
-                _log(f"PERMISSION: exact alarm request failed: {exc!r}")
-            try:
-                full_screen = await self.notifications.request_full_screen_intent_permission()
-                _log(f"PERMISSION: full-screen intent={full_screen}")
-            except Exception as exc:
-                _log(f"PERMISSION: full-screen intent request failed: {exc!r}")
+            import flet_permission_handler as fph
 
-            try:
-                import flet_permission_handler as fph
-
-                permission_handler = self.permission_handler
-                if permission_handler is None:
-                    raise RuntimeError("PermissionHandler service is unavailable")
+            permission_handler = self.permission_handler
+            if permission_handler is None:
+                _log("PERMISSION: Android PermissionHandler service is unavailable")
+            else:
                 for permission in (
+                    fph.Permission.SCHEDULE_EXACT_ALARM,
                     fph.Permission.SYSTEM_ALERT_WINDOW,
                     fph.Permission.IGNORE_BATTERY_OPTIMIZATIONS,
                 ):
                     try:
                         status = await permission_handler.request(permission)
-                        _log(f"PERMISSION: {permission.name}={status.name}")
+                        _log(
+                            f"PERMISSION: {permission.name}="
+                            f"{getattr(status, 'name', status)}"
+                        )
                     except Exception as permission_error:
                         _log(
                             f"PERMISSION: {permission.name} request failed: "
                             f"{permission_error!r}"
                         )
-            except Exception as permission_error:
-                _log(
-                    "PERMISSION: Android special-permission handler "
-                    f"unavailable: {permission_error!r}"
-                )
+
+            try:
+                full_screen = await self.notifications.request_full_screen_intent_permission()
+                _log(f"PERMISSION: full-screen intent={full_screen}")
+            except Exception as exc:
+                _log(f"PERMISSION: full-screen intent request failed: {exc!r}")
 
     async def _on_notification_tap(self, event):
         text = (event.payload or "").strip()

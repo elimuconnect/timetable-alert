@@ -43,24 +43,27 @@ class FletAlarm:
             from jnius import autoclass, cast
 
             _log("Pyjnius import succeeded")
+            self.Context = autoclass("android.content.Context")
             self.Intent = autoclass("android.content.Intent")
             self.PendingIntent = autoclass("android.app.PendingIntent")
             self.AlarmManager = autoclass("android.app.AlarmManager")
             self.sdk = int(autoclass("android.os.Build$VERSION").SDK_INT)
             _log(f"Loaded Android alarm classes; sdk={self.sdk}")
-            self.activity = self._get_activity(autoclass)
+            self.activity = self._get_activity(autoclass, cast)
             if self.activity is None:
                 raise RuntimeError("Flet Android Activity is not available")
             _log("Flet Activity host resolved")
 
-            # Use service-name strings instead of loading Context as a Java
-            # class; Context lookup caused ClassNotFoundException in this APK.
-            alarm_service = self.activity.getSystemService("alarm")
+            alarm_service = self.activity.getSystemService(
+                self.Context.ALARM_SERVICE
+            )
             if alarm_service is None:
                 raise RuntimeError("Android AlarmManager service is unavailable")
             self.alarm_manager = cast("android.app.AlarmManager", alarm_service)
 
-            notification_service = self.activity.getSystemService("notification")
+            notification_service = self.activity.getSystemService(
+                self.Context.NOTIFICATION_SERVICE
+            )
             if notification_service is not None:
                 self.notification_manager = cast(
                     "android.app.NotificationManager", notification_service
@@ -73,13 +76,13 @@ class FletAlarm:
             _log_exception("Android initialization unavailable", error)
 
     @staticmethod
-    def _get_activity(autoclass):
+    def _get_activity(autoclass, cast):
         configured_host = os.environ.get("MAIN_ACTIVITY_HOST_CLASS_NAME")
         candidates = (
             configured_host,
-            "org.flet.app.FletActivity",
             "org.kivy.android.PythonActivity",
             "org.renpy.android.PythonActivity",
+            "org.flet.app.FletActivity",
         )
         seen = set()
         for class_name in candidates:
@@ -90,8 +93,7 @@ class FletAlarm:
                 host = autoclass(class_name)
                 raw_activity = host.mActivity
                 if raw_activity is not None:
-                    # Preserve the Activity proxy supplied by Flet's host.
-                    return raw_activity
+                    return cast("android.app.Activity", raw_activity)
             except Exception as error:
                 _log(f"Activity host {class_name!r} unavailable: {error}")
         return None
