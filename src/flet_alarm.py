@@ -42,14 +42,16 @@ class FletAlarm:
         try:
             from jnius import autoclass, cast
 
-            self._cast = cast
+            _log("Pyjnius import succeeded")
             self.Intent = autoclass("android.content.Intent")
             self.PendingIntent = autoclass("android.app.PendingIntent")
             self.AlarmManager = autoclass("android.app.AlarmManager")
             self.sdk = int(autoclass("android.os.Build$VERSION").SDK_INT)
-            self.activity = self._get_activity(autoclass, cast)
+            _log(f"Loaded Android alarm classes; sdk={self.sdk}")
+            self.activity = self._get_activity(autoclass)
             if self.activity is None:
                 raise RuntimeError("Flet Android Activity is not available")
+            _log("Flet Activity host resolved")
 
             # Use service-name strings instead of loading Context as a Java
             # class; Context lookup caused ClassNotFoundException in this APK.
@@ -71,7 +73,7 @@ class FletAlarm:
             _log_exception("Android initialization unavailable", error)
 
     @staticmethod
-    def _get_activity(autoclass, cast):
+    def _get_activity(autoclass):
         configured_host = os.environ.get("MAIN_ACTIVITY_HOST_CLASS_NAME")
         candidates = (
             configured_host,
@@ -88,7 +90,8 @@ class FletAlarm:
                 host = autoclass(class_name)
                 raw_activity = host.mActivity
                 if raw_activity is not None:
-                    return cast("android.app.Activity", raw_activity)
+                    # Preserve the Activity proxy supplied by Flet's host.
+                    return raw_activity
             except Exception as error:
                 _log(f"Activity host {class_name!r} unavailable: {error}")
         return None
